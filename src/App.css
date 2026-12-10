@@ -3691,6 +3691,21 @@ kbd {
   animation: terminal-dock-in 260ms cubic-bezier(.2, .82, .2, 1) both;
 }
 
+.terminal-file-drop {
+  position: absolute;
+  z-index: 11;
+  inset: 6px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  border: 2px dashed var(--accent);
+  background: rgba(16, 19, 17, 0.92);
+  color: var(--terminal-text);
+  text-align: center;
+  font: 13px/1.5 var(--mono);
+  pointer-events: none;
+}
+
 .terminal-loading {
   align-content: start;
   grid-template-rows: auto auto auto;

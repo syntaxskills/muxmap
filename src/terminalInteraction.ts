@@ -8,6 +8,18 @@ export const COMMAND_DOUBLE_ENTER_MS = 900
 export const COMMAND_SUBMIT_ENTER_DELAY_MS = 150
 export const MAX_BROWSER_TERMINAL_SCROLLBACK = 2000
 
+export function consumeTerminalFileDrag(event: {
+  dataTransfer: Pick<DataTransfer, 'types' | 'dropEffect'> | null
+  preventDefault(): void
+  stopPropagation(): void
+}, enabled: boolean) {
+  if (!event.dataTransfer?.types.includes('Files')) return false
+  event.preventDefault()
+  event.stopPropagation()
+  event.dataTransfer.dropEffect = enabled ? 'copy' : 'none'
+  return true
+}
+
 export function terminalVirtualKeyData(data: string, shift: boolean, applicationCursorKeysMode: boolean) {
   if (shift && data === '\t') return '\x1b[Z'
   if (data.startsWith('\x1b[') && /^[ABCD]$/.test(data.slice(2))) {

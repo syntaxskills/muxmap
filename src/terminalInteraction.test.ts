@@ -1,6 +1,35 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { COMMAND_DOUBLE_ENTER_MS, COMMAND_SUBMIT_ENTER_DELAY_MS, MAX_BROWSER_TERMINAL_SCROLLBACK, attachTerminalTouchScroll, coalesceTerminalSgrWheelLines, commandInputEnterAction, commandInputSubmissionWrites, consumeTerminalWheel, dragOffset, drainTerminalOutputBuffer, forceTerminalTextSelection, normalizeTerminalOpacity, normalizeTerminalSplit, shouldCopyTerminalSelection, shouldDropDuplicateTerminalInput, stopSessionIntent, terminalMousePosition, terminalScrollbackLimit, terminalShortcutData, terminalVirtualKeyData, terminalSgrWheelBatchReports, terminalSgrWheelReports, terminalWheelHandledByApplication } from './terminalInteraction.ts'
+import { COMMAND_DOUBLE_ENTER_MS, COMMAND_SUBMIT_ENTER_DELAY_MS, MAX_BROWSER_TERMINAL_SCROLLBACK, attachTerminalTouchScroll, coalesceTerminalSgrWheelLines, commandInputEnterAction, commandInputSubmissionWrites, consumeTerminalFileDrag, consumeTerminalWheel, dragOffset, drainTerminalOutputBuffer, forceTerminalTextSelection, normalizeTerminalOpacity, normalizeTerminalSplit, shouldCopyTerminalSelection, shouldDropDuplicateTerminalInput, stopSessionIntent, terminalMousePosition, terminalScrollbackLimit, terminalShortcutData, terminalVirtualKeyData, terminalSgrWheelBatchReports, terminalSgrWheelReports, terminalWheelHandledByApplication } from './terminalInteraction.ts'
+
+test('file drags prevent navigation and child input, including while uploads are unavailable', () => {
+  for (const enabled of [true, false]) {
+    let prevented = false
+    let stopped = false
+    const dataTransfer = { types: ['text/uri-list', 'Files'], dropEffect: 'none' as DataTransfer['dropEffect'] }
+    assert.equal(consumeTerminalFileDrag({
+      dataTransfer,
+      preventDefault() { prevented = true },
+      stopPropagation() { stopped = true },
+    }, enabled), true)
+    assert.equal(prevented, true)
+    assert.equal(stopped, true)
+    assert.equal(dataTransfer.dropEffect, enabled ? 'copy' : 'none')
+  }
+})
+
+test('text and link drags retain native behavior in the terminal', () => {
+  for (const types of [[], ['text/plain'], ['text/uri-list']]) {
+    const dataTransfer = { types, dropEffect: 'link' as DataTransfer['dropEffect'] }
+    assert.equal(consumeTerminalFileDrag({
+      dataTransfer,
+      preventDefault() { assert.fail('Non-file drags must keep their default behavior') },
+      stopPropagation() { assert.fail('Non-file drags must reach their target') },
+    }, true), false)
+    assert.equal(dataTransfer.dropEffect, 'link')
+  }
+  assert.equal(consumeTerminalFileDrag({ dataTransfer: null, preventDefault() {}, stopPropagation() {} }, true), false)
+})
 
 test('terminal dragging follows the pointer without changing its starting offset', () => {
   assert.deepEqual(dragOffset({ x: 20, y: -10 }, { x: 100, y: 80 }, { x: 145, y: 55 }), { x: 65, y: -35 })

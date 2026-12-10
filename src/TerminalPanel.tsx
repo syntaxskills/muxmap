@@ -7,7 +7,7 @@ import { api } from './api.ts'
 import { copyText } from './clipboard.ts'
 import type { AgentActivity, NodeType, TerminalInputHistoryItem, TerminalSession, TerminalStatus, WorkNode } from './model.ts'
 import { NodeColorPicker } from './NodeColorPicker.tsx'
-import { COMMAND_DOUBLE_ENTER_MS, COMMAND_SUBMIT_ENTER_DELAY_MS, attachTerminalTouchScroll, coalesceTerminalSgrWheelLines, commandInputEnterAction, commandInputSubmissionWrites, consumeTerminalWheel, dragOffset, drainTerminalOutputBuffer, forceTerminalTextSelection, shouldCopyTerminalSelection, shouldDropDuplicateTerminalInput, stopSessionIntent, terminalMousePosition, terminalScrollbackLimit, terminalShortcutData, terminalVirtualKeyData, terminalSgrWheelReports, terminalWheelHandledByApplication, type RecentTerminalInput, type TerminalWheelMode } from './terminalInteraction.ts'
+import { COMMAND_DOUBLE_ENTER_MS, COMMAND_SUBMIT_ENTER_DELAY_MS, attachTerminalTouchScroll, coalesceTerminalSgrWheelLines, commandInputEnterAction, commandInputSubmissionWrites, consumeTerminalFileDrag, consumeTerminalWheel, dragOffset, drainTerminalOutputBuffer, forceTerminalTextSelection, shouldCopyTerminalSelection, shouldDropDuplicateTerminalInput, stopSessionIntent, terminalMousePosition, terminalScrollbackLimit, terminalShortcutData, terminalVirtualKeyData, terminalSgrWheelReports, terminalWheelHandledByApplication, type RecentTerminalInput, type TerminalWheelMode } from './terminalInteraction.ts'
 import { createTerminalLifecycle } from './terminalLifecycle.ts'
 import { attachTerminalRecovery } from './terminalRecovery.ts'
 import { loadAddonWithFallback } from './terminalRenderer.ts'
@@ -78,6 +78,7 @@ export function TerminalPanel({ session, node, opacity, fontSize, cursorBlink, s
   const [stopConfirming, setStopConfirming] = useState(false)
   const [commandInput, setCommandInput] = useState('')
   const [uploading, setUploading] = useState('')
+  const [fileDragging, setFileDragging] = useState(false)
   const [attachments, setAttachments] = useState<UploadedFileAttachment[]>([])
   const [copiedPath, setCopiedPath] = useState('')
   const [commandEnterArmed, setCommandEnterArmed] = useState(false)
@@ -444,6 +445,7 @@ export function TerminalPanel({ session, node, opacity, fontSize, cursorBlink, s
       }
     } finally {
       setUploading('')
+      if (textarea.isConnected && !textarea.disabled) textarea.focus()
     }
   }
 
@@ -468,7 +470,19 @@ export function TerminalPanel({ session, node, opacity, fontSize, cursorBlink, s
   const statusLabel = connection === 'connecting' ? 'Connecting…' : connection === 'closed' ? 'Disconnected' : visibleAgent ? agentStatusText(visibleAgent) : status
 
   return (
-    <section className={`terminal terminal-window ${floating ? 'is-floating' : 'is-docked'} ${isFullscreen ? 'is-fullscreen' : ''}`} role="dialog" aria-label={`Terminal for ${node.title}`} aria-busy={connection === 'connecting'} style={style}>
+    <section className={`terminal terminal-window ${floating ? 'is-floating' : 'is-docked'} ${isFullscreen ? 'is-fullscreen' : ''}`} role="dialog" aria-label={`Terminal for ${node.title}`} aria-busy={connection === 'connecting'} style={style}
+      onDragOverCapture={(event) => {
+        if (consumeTerminalFileDrag(event, !inputDisabled && !uploading)) setFileDragging(true)
+      }}
+      onDragLeaveCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFileDragging(false)
+      }}
+      onDropCapture={(event) => {
+        setFileDragging(false)
+        if (consumeTerminalFileDrag(event, !inputDisabled && !uploading)) void uploadCommandFiles(Array.from(event.dataTransfer.files))
+      }}
+    >
+      {fileDragging && !inputDisabled && !uploading && <div className="terminal-file-drop" role="status">Drop files to add to your message</div>}
       <div className={`terminal-header ${showNodeEditor ? 'has-node-editor' : ''} ${stopConfirming ? 'has-stop-confirm' : ''}`} onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag}>
         <button className="terminal-title" type="button" onClick={() => setShowNodeEditor((value) => !value)} aria-expanded={showNodeEditor} title={[node.type, node.project, node.jiraKey, node.repoPath, node.note].filter(Boolean).join('\n')}><span className="terminal-node-link"><Link2Icon /> linked</span><strong>{node.title}</strong><span className="terminal-session-name">{session.runtimeName}</span><span className="terminal-details-hint">Details <ChevronDownIcon aria-hidden="true" /></span></button>
         <div className="terminal-actions">
@@ -561,7 +575,7 @@ export function TerminalPanel({ session, node, opacity, fontSize, cursorBlink, s
           <input ref={uploadInputRef} type="file" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; void uploadCommandFiles(files) }} />
           {inputHistory.length > 0 && <button className="is-history" type="button" onClick={() => navigateCommandHistory(1)} title="Previous input">↑</button>}
           {historyIndex >= 0 && <button className="is-history" type="button" onClick={() => navigateCommandHistory(-1)} title="Next input">↓</button>}
-          <button className="terminal-upload-trigger" type="button" onClick={() => uploadInputRef.current?.click()} disabled={inputDisabled || Boolean(uploading)} aria-label="Upload files" title="Upload images or files (up to 20 MB each)"><UploadIcon aria-hidden="true" /></button>
+          <button className="terminal-upload-trigger" type="button" onClick={() => uploadInputRef.current?.click()} disabled={inputDisabled || Boolean(uploading)} aria-label="Upload files" title="Upload or drop images or files onto the terminal (up to 20 MB each)"><UploadIcon aria-hidden="true" /></button>
           <TerminalShortcuts disabled={inputDisabled} onSend={sendTerminalShortcut} onPaste={pasteCommandInput} />
           <button className="is-send" type="submit" disabled={!commandInput.trim() || inputDisabled || Boolean(uploading)}>Send</button>
         </div>
