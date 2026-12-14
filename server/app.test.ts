@@ -568,7 +568,17 @@ test('file preview API renders markdown and html with MuxMap actions', async () 
     const mermaid = await fetch(`${base}/api/vendor/mermaid.esm.min.mjs`, { headers: { cookie } })
     assert.equal(mermaid.status, 200)
     assert.match(mermaid.headers.get('content-type') ?? '', /^text\/javascript/)
-    assert.match(await mermaid.text(), /mermaid/)
+    const module = await mermaid.text()
+    const imports = [...module.matchAll(/["'](\.\/chunks\/[^"']+\.mjs)["']/g)]
+    assert.ok(imports.length > 0)
+    for (const [, path] of imports) {
+      const chunk = await fetch(new URL(path, mermaid.url), { headers: { cookie } })
+      assert.equal(chunk.status, 200, path)
+      assert.match(chunk.headers.get('content-type') ?? '', /^text\/javascript/)
+      await chunk.arrayBuffer()
+    }
+    assert.equal((await fetch(new URL(imports[0][1], mermaid.url))).status, 401)
+    assert.equal((await fetch(new URL(imports[0][1] + '.map', mermaid.url), { headers: { cookie } })).status, 404)
 
     const source = await fetch(`${base}/api/files/open?path=${encodeURIComponent('README.md')}&cwd=${encodeURIComponent(root)}&renderer=source`, { headers: { cookie } })
     assert.match(await source.text(), /<table>/)

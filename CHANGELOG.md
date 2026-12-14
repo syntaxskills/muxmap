@@ -45,6 +45,7 @@ All notable changes to MuxMap are documented here.
 
 ### Fixed
 
+- Fixed Markdown previews showing Mermaid source instead of diagrams when the browser could not load the renderer's modules.
 - Let expanded mindmap nodes grow with wrapped metadata text, and changed todo/done to a red corner todo marker that disappears when marked done.
 - Accepted Claude hook event names from camelCase and nested payloads so `PreToolUse` reliably clears needs-input markers, and locked manual Agent statuses to be temporary corrections that later hooks can replace.
 - Preserved completed and needs-input Agent states when Claude sends a later `idle_prompt`, and stopped late `SubagentStop` events from reviving completed nodes as working.

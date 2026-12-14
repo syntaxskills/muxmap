@@ -676,10 +676,15 @@ export function createMuxMapServer(options: ServerOptions) {
           return response.end(fileSourcePreviewHtml(file.path, content, line, header))
         }
 
-        if (request.method === 'GET' && url.pathname === '/api/vendor/mermaid.esm.min.mjs') {
-          if (!existsSync(mermaidModulePath)) return sendJson(response, 503, { error: 'Mermaid renderer is not installed' })
-          response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, max-age=31536000' })
-          return response.end(readFileSync(mermaidModulePath))
+        const mermaidChunk = url.pathname.match(/^\/api\/vendor\/(chunks\/mermaid\.esm\.min\/[\w-]+\.mjs)$/)
+        if (request.method === 'GET' && (url.pathname === '/api/vendor/mermaid.esm.min.mjs' || mermaidChunk)) {
+          const file = mermaidChunk ? join(dirname(mermaidModulePath), mermaidChunk[1]) : mermaidModulePath
+          if (!existsSync(file)) return sendJson(response, mermaidChunk ? 404 : 503, { error: 'Mermaid renderer is not installed' })
+          response.writeHead(200, {
+            'content-type': 'text/javascript; charset=utf-8',
+            'cache-control': mermaidChunk ? 'private, max-age=31536000' : 'private, no-cache',
+          })
+          return response.end(readFileSync(file))
         }
 
         if (request.method === 'POST' && url.pathname === '/api/files/action') {
