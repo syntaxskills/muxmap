@@ -159,7 +159,7 @@ type RecoverableSession = {
 export function canRecoverAgentSession(session: RecoverableSession) {
   const runtimeMissing = session.runtimeExists === false || session.status === 'stopped'
   if (session.backend !== 'tmux' || !runtimeMissing || !session.agent) return false
-  if (session.agent.kind === 'codex' || session.agent.kind === 'claude') return Boolean(session.agent.externalSessionId)
+  if (['codex', 'claude', 'kimi'].includes(session.agent.kind)) return Boolean(session.agent.externalSessionId)
   if (session.agent.kind === 'pi') return Boolean(session.agent.externalSessionPath || session.agent.externalSessionId)
   return false
 }

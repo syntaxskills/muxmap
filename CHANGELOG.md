@@ -6,6 +6,7 @@ All notable changes to MuxMap are documented here.
 
 ### Changed
 
+- Added Kimi Code detection, status hooks, notifications, and tmux conversation recovery.
 - Added file drag and drop across the terminal window, with upload feedback and host paths inserted into the message draft.
 - Added mobile terminal arrow keys and a Shift toggle for arrows and Tab, including application cursor mode support.
 - Replaced fixed lifecycle stages as the default workflow with per-node Notes & artifacts streams. Terminal-opened links and files are captured automatically, agents can append context through MCP, and humans can add, edit, or delete each entry.

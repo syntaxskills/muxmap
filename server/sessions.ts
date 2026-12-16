@@ -298,6 +298,7 @@ function sessionNames(backend: TerminalBackend, workspaceId: string, label: stri
 export function agentResumeCommand(activity: AgentActivity) {
   if (activity.kind === 'codex' && activity.externalSessionId) return ['codex', 'resume', activity.externalSessionId]
   if (activity.kind === 'claude' && activity.externalSessionId) return ['claude', '--resume', activity.externalSessionId]
+  if (activity.kind === 'kimi' && activity.externalSessionId) return ['kimi', '--session', activity.externalSessionId]
   if (activity.kind === 'pi') {
     const session = activity.externalSessionPath ?? activity.externalSessionId
     if (session) return ['pi', '--session', session]

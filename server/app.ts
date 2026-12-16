@@ -627,10 +627,10 @@ export function createMuxMapServer(options: ServerOptions) {
         const locator = body.locator && typeof body.locator === 'object'
           ? body.locator as Record<string, unknown>
           : typeof body.tmuxPane === 'string' ? { backend: 'tmux', paneId: body.tmuxPane } : undefined
-        if (!['codex', 'claude', 'pi'].includes(String(body.kind)) || !locator || !['tmux', 'zellij'].includes(String(locator.backend)) || !body.event || typeof body.event !== 'object') {
+        if (!['codex', 'claude', 'kimi', 'pi'].includes(String(body.kind)) || !locator || !['tmux', 'zellij'].includes(String(locator.backend)) || !body.event || typeof body.event !== 'object') {
           throw new Error('kind, terminal locator, and event are required')
         }
-        const activity = sessions.recordAgentEvent(locator as import('./sessions.ts').AgentLocator, body.kind as 'codex' | 'claude' | 'pi', body.event as Record<string, unknown>)
+        const activity = sessions.recordAgentEvent(locator as import('./sessions.ts').AgentLocator, body.kind as 'codex' | 'claude' | 'kimi' | 'pi', body.event as Record<string, unknown>)
         return sendJson(response, 202, { activity })
       }
 

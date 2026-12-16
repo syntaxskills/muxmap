@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/syntaxskills/muxmap/actions/workflows/ci.yml/badge.svg)](https://github.com/syntaxskills/muxmap/actions/workflows/ci.yml)
 
-**A mindmap for your Claude Code and Codex terminals.**
+**A mindmap for your Claude Code, Codex, Kimi Code, and Pi terminals.**
 
 Running several coding-agent sessions across repos and tasks? MuxMap gives each terminal a place on a map, so you can see what it belongs to, spot sessions that need attention, and get back to the right work.
 
@@ -16,7 +16,7 @@ Group work by repo, feature, or ticket. Attach a persistent terminal to any node
 
 ## Why use it?
 
-- **Remember what each terminal is for.** Put Claude Code, Codex, Pi, ordinary shells, and SSH sessions next to their repo, task, notes, and links.
+- **Remember what each terminal is for.** Put Claude Code, Codex, Kimi Code, Pi, ordinary shells, and SSH sessions next to their repo, task, notes, and links.
 - **See what needs your attention.** Optional agent hooks show working, completed, and waiting-for-input states, with in-page or system notifications.
 - **Pick up where you left off.** tmux on macOS/Linux or Zellij on Windows keeps terminals running when the browser disconnects.
 - **Keep context with the work.** Save notes, opened files, and Jira/GitHub/GitLab/Lark links on each node.
@@ -31,7 +31,7 @@ MuxMap runs locally and stores workspace data in SQLite. Bring your own installe
 - **Git and Node.js with npm.** Use a current Node.js 22.x or 24.x release. Node 22 must be **22.13 or newer** because the server uses [built-in SQLite](https://nodejs.org/api/sqlite.html).
 - **A terminal multiplexer on your PATH:** `tmux` on macOS/Linux, or **Zellij 0.44.3+** on Windows.
 - **Native build tools for `node-pty`:** Python and a C/C++ toolchain. See the [platform prerequisites](https://github.com/microsoft/node-pty#dependencies) if installation fails.
-- **Optional:** `claude`, `codex`, or `pi`, installed and authenticated if you want to run that agent. Ordinary terminals work without an agent.
+- **Optional:** `claude`, `codex`, `kimi`, or `pi`, installed and authenticated if you want to run that agent. Ordinary terminals work without an agent.
 
 ### Install and run
 
@@ -76,6 +76,7 @@ The installer detects CLIs on your PATH and updates their local configuration:
 
 - Codex: `~/.codex/hooks.json`
 - Claude Code: `~/.claude/settings.json`
+- Kimi Code: `~/.kimi-code/config.toml` (legacy Kimi CLI uses `~/.kimi/config.toml`)
 - Pi: `~/.pi/agent/extensions/muxmap-status.ts`
 
 It preserves unrelated Codex/Claude hooks. Start an agent in a MuxMap terminal after installation, then enable notifications in **Settings** if you want alerts. Hooks identify the current terminal; they don't import all of your existing agent sessions. Plain terminals without a locator do nothing, and ordinary tmux/Zellij sessions are ignored.

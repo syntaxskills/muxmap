@@ -68,7 +68,7 @@ export type NodeNoteEntry = {
 export type TerminalStatus = 'running' | 'detached' | 'suspended' | 'stopped' | 'error'
 export type TerminalBackend = 'tmux' | 'zellij'
 
-export type AgentKind = 'codex' | 'claude' | 'pi' | 'ssh'
+export type AgentKind = 'codex' | 'claude' | 'kimi' | 'pi' | 'ssh'
 export type AgentActivity = {
   kind: AgentKind
   state: 'unavailable' | 'working' | 'delegated' | 'standby' | 'needs_input' | 'completed' | 'read'

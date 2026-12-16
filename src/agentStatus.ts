@@ -1,6 +1,6 @@
 import type { AgentActivity } from './model.ts'
 
-export const agentNames: Record<AgentActivity['kind'], string> = { codex: 'Codex', claude: 'Claude Code', pi: 'Pi', ssh: 'SSH' }
+export const agentNames: Record<AgentActivity['kind'], string> = { codex: 'Codex', claude: 'Claude Code', kimi: 'Kimi Code', pi: 'Pi', ssh: 'SSH' }
 const states: Record<AgentActivity['state'], string> = { unavailable: 'Status unavailable', working: 'Working', delegated: 'Working (background)', standby: 'Waiting on you', needs_input: 'Needs input', completed: 'Completed', read: 'Read' }
 
 export function agentStatusText(agent: AgentActivity, now = Date.now()) {

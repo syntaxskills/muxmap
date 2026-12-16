@@ -48,7 +48,7 @@ type UpdateNodeStepInput = { status?: unknown; ref?: unknown; url?: unknown; not
 type NodeNoteInput = { kind?: unknown; label?: unknown; body?: unknown; url?: unknown }
 
 const nodeTypes: NodeType[] = ['workspace', 'repo', 'feature', 'ticket', 'note', 'todo', 'terminal']
-const agentKinds: AgentEventLogEntry['kind'][] = ['codex', 'claude', 'pi']
+const agentKinds: AgentEventLogEntry['kind'][] = ['codex', 'claude', 'kimi', 'pi']
 const agentStates: AgentActivity['state'][] = ['unavailable', 'working', 'delegated', 'standby', 'needs_input', 'completed', 'read']
 const nodeStepStatuses: NodeStepStatus[] = ['pending', 'done']
 const nodeStepInputFields = ['status', 'ref', 'url', 'note'] as const
@@ -190,6 +190,7 @@ function taskDescription(value: unknown) {
 function eventSummary(event: Record<string, unknown>, payload?: Record<string, unknown>) {
   const message = typeof event.message === 'string' ? event.message
     : typeof event.last_assistant_message === 'string' ? event.last_assistant_message
+    : typeof event.response_text === 'string' ? event.response_text
     : typeof event.task_subject === 'string' ? event.task_subject
     : typeof payload?.message === 'string' ? payload.message
     : typeof payload?.last_assistant_message === 'string' ? payload.last_assistant_message

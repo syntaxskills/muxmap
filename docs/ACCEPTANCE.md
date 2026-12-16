@@ -64,7 +64,7 @@
 - [x] Runtime inventory discovers every live `muxmap*` tmux/Zellij session
 - [x] Orphan sessions can attach to a selected node, create a root terminal node, or stop
 - [x] Node deletion explicitly keeps the runtime as an orphan or stops it with the node
-- [x] Codex, Claude Code, Pi, and SSH are detected from local terminal process trees
+- [x] Codex, Claude Code, Kimi Code, Pi, and SSH are detected from local terminal process trees
 - [x] Local Agent hooks expose working, needs-input, completed/read, and elapsed-time state
 - [x] Agent hooks outside MuxMap are safe: plain terminals no-op and non-`muxmap*` sessions are ignored
 - [x] Agent activity persists across browser refresh and includes orphan sessions

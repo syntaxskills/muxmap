@@ -119,7 +119,7 @@ export async function main() {
     const locator = tmuxPane
       ? { backend: 'tmux', paneId: tmuxPane }
       : zellijSession ? { backend: 'zellij', runtimeName: zellijSession, paneId: process.env.ZELLIJ_PANE_ID } : undefined
-    if (!locator || !['codex', 'claude'].includes(kind)) return
+    if (!locator || !['codex', 'claude', 'kimi'].includes(kind)) return
 
     const headers = { 'content-type': 'application/json', 'x-muxmap-hook': '1' }
     if (process.env.MUXMAP_TOKEN) headers.authorization = `Basic ${Buffer.from(`muxmap:${process.env.MUXMAP_TOKEN}`).toString('base64')}`

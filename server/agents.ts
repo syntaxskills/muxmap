@@ -61,6 +61,8 @@ export function detectAgentKind(panePid: number, processes: ProcessInfo[]): Agen
     const tokens = process.command.trim().split(/\s+/)
     const executable = tokens[0]?.split('/').pop()?.toLowerCase()
     if (!executable) return []
+    if (/^python(?:\d+(?:\.\d+)?)?$/.test(executable) &&
+      (tokens[1]?.split('/').pop() === 'kimi' || (tokens[1] === '-m' && tokens[2] === 'kimi_cli'))) return ['kimi']
     if (['node', 'bun', 'deno'].includes(executable)) {
       const script = tokens.slice(1).find((token) => !token.startsWith('-'))
       return script ? [executable, script.toLowerCase()] : [executable]
@@ -69,6 +71,7 @@ export function detectAgentKind(panePid: number, processes: ProcessInfo[]): Agen
   })
   if (targets.some((target) => target.split('/').pop() === 'codex' || target.includes('@openai/codex'))) return 'codex'
   if (targets.some((target) => target.split('/').pop() === 'claude' || target.includes('@anthropic-ai/claude-code'))) return 'claude'
+  if (targets.some((target) => /(?:^|\/)kimi(?:-code)?(?:\.exe)?$/.test(target) || target.includes('@moonshot-ai/kimi-code/'))) return 'kimi'
   if (targets.some((target) => target.split('/').pop() === 'pi' || target.includes('pi-coding-agent'))) return 'pi'
   if (targets.some((target) => target.split('/').pop() === 'ssh')) return 'ssh'
 }
@@ -235,13 +238,19 @@ export function agentActivityFromEvent(
   const notification = eventField(input, ['notification_type', 'notificationType']) ?? ''
   let state: AgentActivity['state'] | undefined
   if (event === 'UserPromptSubmit' || event === 'PreToolUse' || event === 'before_agent_start' || event === 'agent_start' || event === 'SubagentStart' || event === 'TaskCreated') state = 'working'
-  if (['terminal_input_submitted', 'PostToolUse', 'PostToolUseFailure', 'ElicitationResult'].includes(event)) state = 'working'
+  if (['terminal_input_submitted', 'PostToolUse', 'PostToolUseFailure', 'ElicitationResult', 'PermissionResult'].includes(event)) state = 'working'
   if (event === 'Stop' || event === 'StopFailure' || event === 'agent_end' || notification === 'agent_completed') state = 'completed'
   if (event === 'Notification' && notification === 'idle_prompt') state = 'completed'
   const claudeStopBackground = kind === 'claude' && event === 'Stop' ? claudeStopBackgroundState(input, Date.parse(now), options.fs ?? realTranscriptFs) : undefined
   if (claudeStopBackground) state = claudeStopBackground.state
   if (event === 'PermissionRequest' || (event === 'Notification' && /permission_prompt|agent_needs_input|elicitation_dialog|elicitation_url_dialog/.test(notification))) state = 'needs_input'
   if (event === 'Stop' && asksForInput(input.last_assistant_message)) state = 'needs_input'
+  if (kind === 'kimi') {
+    if (event === 'TurnStarted') state = 'working'
+    if (event === 'Interrupt') state = 'read'
+    if (event === 'PreToolUse' && input.tool_name === 'AskUserQuestion') state = 'needs_input'
+    if (event === 'Stop' && asksForInput(input.response_text)) state = 'needs_input'
+  }
   if (!state && event === 'SessionStart') state = 'read'
   if (!state) return null
   return { kind, state, since: now, ...(claudeStopBackground?.standbyReason ? { standbyReason: claudeStopBackground.standbyReason } : {}), ...(claudeStopBackground?.staleTeammate ? { staleTeammate: true } : {}), ...agentSessionInfoFromEvent(input) }
@@ -254,7 +263,7 @@ export function shouldPreserveAgentState(current: AgentActivity | undefined, eve
   if (eventName === 'PermissionRequest' && next.kind === 'codex' && current?.kind === 'codex' && current.state === 'needs_input'
     && (!next.externalSessionId || !current.externalSessionId || next.externalSessionId === current.externalSessionId)) return true
   // Recovery signals should not restart completed work or reset an active turn's timer.
-  if (['PostToolUse', 'PostToolUseFailure', 'ElicitationResult'].includes(eventName) && current?.state !== 'needs_input') return true
+  if (['PostToolUse', 'PostToolUseFailure', 'ElicitationResult', 'PermissionResult'].includes(eventName) && current?.state !== 'needs_input') return true
   if (eventName === 'Notification' && notification === 'idle_prompt' && current && ['delegated', 'standby', 'needs_input', 'completed', 'read'].includes(current.state)) return true
   if (next.state !== 'working') return false
   if (!current || !['completed', 'read', 'needs_input', 'delegated', 'standby'].includes(current.state)) return false

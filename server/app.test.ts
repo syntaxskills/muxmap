@@ -1960,6 +1960,33 @@ test('Codex recovery recreates a missing tracked tmux session with codex resume'
   }
 })
 
+test('Kimi hooks bind session details and recover the same conversation after tmux exits', async () => {
+  const tmux = fakeTmux()
+  const server = createMuxMapServer({ databasePath: ':memory:', allowedRoots: [], platform: 'linux', tmux })
+  try {
+    const base = `http://127.0.0.1:${(await server.listen(0)).port}`
+    const node = server.store.createNode('default', { parentId: 'workspace', title: 'Kimi', type: 'terminal', repoPath: process.cwd() })
+    const cookie = (await fetch(`${base}/api/auth`)).headers.get('set-cookie')!.split(';')[0]
+    const headers = { cookie, origin: base, 'content-type': 'application/json' }
+    const { session } = await fetch(`${base}/api/nodes/${node.id}/session`, { method: 'POST', headers, body: '{}' }).then(r => r.json()) as { session: TerminalSession }
+    tmux.panes = () => [{ runtimeName: session.runtimeName, paneId: '%7', pid: 700 }]
+    const event = { hook_event_name: 'Stop', session_id: 'kimi-test', response_text: 'Done.', transcript_path: '/tmp/wire.jsonl' }
+    const response = await fetch(`${base}/api/agent-events`, {
+      method: 'POST', headers: { 'x-muxmap-hook': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'kimi', tmuxPane: '%7', event }),
+    })
+    assert.equal(response.status, 202)
+    assert.equal(server.store.getAgentActivity(session.runtimeName)?.externalSessionPath, event.transcript_path)
+    assert.equal(server.store.listAgentEvents(session.runtimeName)[0].summary, 'Done.')
+    tmux.live.clear()
+    const recovered = await fetch(`${base}/api/sessions/${session.id}/recover-agent`, { method: 'POST', headers, body: '{}' })
+    assert.equal(recovered.status, 200)
+    assert.deepEqual(tmux.createCommands.at(-1), ['kimi', '--session', 'kimi-test'])
+  } finally {
+    await server.close()
+  }
+})
+
 test('bulk agent recovery resumes only missing active sessions sequentially', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-bulk-recover-api-')))
   const tmux = fakeTmux()

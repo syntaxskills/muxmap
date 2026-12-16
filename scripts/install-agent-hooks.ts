@@ -8,7 +8,7 @@ import { addCommandHooks, isMuxMapAgentHookCommand } from '../server/agents.ts'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const mode = process.argv[2] === 'status' ? 'status' : 'install'
 const available = (command: string) => spawnSync(command, ['--version'], { shell: process.platform === 'win32', stdio: 'ignore' }).status === 0
-const hookCommand = (kind: 'codex' | 'claude') => `node "${join(root, 'server/agent-hook.mjs')}" ${kind}`
+const hookCommand = (kind: 'codex' | 'claude' | 'kimi') => `node "${join(root, 'server/agent-hook.mjs')}" ${kind}`
 
 function readJson(path: string) {
   try {
@@ -57,6 +57,31 @@ function printJsonStatus(path: string, kind: 'codex' | 'claude', events: string[
   if (stale.length > 0) console.log(`  stale events: ${stale.join(', ')}`)
 }
 
+function configureKimi() {
+  const version = spawnSync('kimi', ['--version'], { shell: process.platform === 'win32', encoding: 'utf8', timeout: 10000 })
+  if (version.status !== 0) return console.log('kimi: unavailable')
+  const legacy = /\b[01]\.\d+\.\d+\b/.test(version.stdout)
+  const directory = legacy ? process.env.KIMI_SHARE_DIR || join(homedir(), '.kimi') : process.env.KIMI_CODE_HOME || join(homedir(), '.kimi-code')
+  const path = join(directory, 'config.toml')
+  const original = existsSync(path) ? readFileSync(path, 'utf8') : ''
+  const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'Notification', 'SessionEnd']
+  if (!legacy) events.push('PermissionRequest', 'PermissionResult', 'StopFailure', 'Interrupt', 'TurnStarted')
+  const rules = events.map(event => `[[hooks]]\nevent = "${event}"\ncommand = ${JSON.stringify(hookCommand('kimi'))}\ntimeout = 3`)
+  const block = `# BEGIN MuxMap hooks\n${rules.join('\n\n')}\n# END MuxMap hooks`
+  const existing = /^# BEGIN MuxMap hooks\r?\n[\s\S]*?^# END MuxMap hooks\r?$/m
+  const installed = existing.test(original)
+  if (mode === 'status') {
+    const state = original.replaceAll('\r\n', '\n').includes(block) ? 'current' : installed ? 'outdated' : 'missing'
+    return console.log(`kimi: ${state} (${path})`)
+  }
+  if (!installed && /^# (BEGIN|END) MuxMap hooks/m.test(original)) throw new Error(`Incomplete MuxMap hook block in ${path}`)
+  if (/^\s*hooks\s*=/m.test(original)) throw new Error(`Use [[hooks]] tables instead of an inline hooks array in ${path}`)
+  const updated = installed ? original.replace(existing, () => block) : `${original}${original ? '\n\n' : ''}${block}\n`
+  mkdirSync(directory, { recursive: true })
+  if (original !== updated) writeFileSync(path, updated, { mode: 0o600 })
+  console.log(`Updated kimi hooks in ${path}`)
+}
+
 function installPi() {
   const target = join(homedir(), '.pi/agent/extensions/muxmap-status.ts')
   mkdirSync(dirname(target), { recursive: true })
@@ -73,6 +98,7 @@ function printPiStatus() {
   console.log(`pi: ${existsSync(target) ? 'installed' : 'missing'} (${target})`)
 }
 
+configureKimi()
 if (mode === 'status') {
   printJsonStatus(join(homedir(), '.codex/hooks.json'), 'codex', ['SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd'])
   printJsonStatus(join(homedir(), '.claude/settings.json'), 'claude', ['SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'ElicitationResult', 'Notification', 'TaskCreated', 'TaskCompleted', 'SubagentStart', 'SubagentStop', 'Stop', 'StopFailure', 'SessionEnd'])

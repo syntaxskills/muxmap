@@ -57,6 +57,20 @@ test('MuxMap host detection follows the pane process tree', () => {
   ]), false)
 })
 
+test('Kimi Code detects native, npm and Python entry points and tracks questions and approvals', () => {
+  for (const command of ['kimi-code', '/bin/kimi --session abc', 'node /lib/@moonshot-ai/kimi-code/dist/main.mjs', 'python3.12 /bin/kimi', 'python -m kimi_cli']) {
+    assert.equal(detectAgentKind(1, [{ pid: 2, ppid: 1, command }]), 'kimi')
+  }
+  assert.equal(detectAgentKind(1, [{ pid: 2, ppid: 1, command: 'rg kimi' }]), undefined)
+  const activity = (hook_event_name: string, fields = {}) => agentActivityFromEvent('kimi', { hook_event_name, ...fields })!
+  assert.equal(activity('PreToolUse', { tool_name: 'AskUserQuestion' }).state, 'needs_input')
+  assert.equal(activity('PermissionRequest').state, 'needs_input')
+  assert.equal(activity('PermissionResult').state, 'working')
+  assert.equal(shouldPreserveAgentState(activity('Stop'), { hook_event_name: 'PermissionResult' }, activity('PermissionResult')), true)
+  assert.equal(activity('Stop', { response_text: '继续吗？' }).state, 'needs_input')
+  assert.equal(activity('Interrupt').state, 'read')
+})
+
 test('Codex and Claude lifecycle hooks map to working, input, and completed states', () => {
   const working = agentActivityFromEvent('codex', { hook_event_name: 'UserPromptSubmit' }, '2026-08-07T10:00:00.000Z')
   assert.deepEqual(working, { kind: 'codex', state: 'working', since: '2026-08-07T10:00:00.000Z' })
