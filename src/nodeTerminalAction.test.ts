@@ -21,8 +21,8 @@ test('opening completed or standby terminal acknowledges it without dismissing d
 test('terminal sessions can be suspended manually and resumed without starting fresh', () => {
   const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
 
-  assert.match(app, /async function suspendSession/)
-  assert.match(app, /\/api\/sessions\/\$\{sessionId\}\/suspend/)
+  assert.match(app, /stopSession\(nodeSession\.id, 'suspend'\)/)
+  assert.match(app, /\/api\/sessions\/\$\{sessionId\}\/\$\{action\}/)
   assert.match(app, /Suspend terminal/)
   assert.match(app, /Resume terminal/)
   assert.match(app, /attachTerminal\(Boolean\(session && session\.status !== 'suspended'\)\)/)

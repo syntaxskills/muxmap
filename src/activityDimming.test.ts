@@ -9,7 +9,7 @@ test('inactive terminal node dimming is wired to settings and visible session ac
   assert.match(app, /import \{ activityStaleness, formatActivityAge, sessionActivityTimestamp \} from '\.\/activityTime\.ts'/)
   assert.match(app, /const visibleSessionActivityTimestamps = useMemo/)
   assert.match(app, /return nodeSession && !visibleAgent \? sessionActivityTimestamp\(nodeSession\) : undefined/)
-  assert.match(app, /const activityFade = nodeSession && !visibleAgent \? activityStaleness\(/)
+  assert.match(app, /const activityFade = nodeSession && !visibleAgent \? activityFadeFor\(/)
   assert.match(app, /enabled:\s*settings\['mindmap\.dimInactiveNodes'\]/)
   assert.match(app, /inactiveAfterHours:\s*settings\['mindmap\.inactiveAfterHours'\]/)
   assert.match(app, /oldestPercent:\s*settings\['mindmap\.inactiveOldestPercent'\]/)

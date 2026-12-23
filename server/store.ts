@@ -8,6 +8,7 @@ import {
   type AgentChannelRoute,
   type AgentChannelMessage,
   type AgentEventLogEntry,
+  type AgentEventSummary,
   type NodeLifecycleStep,
   type NodeNoteEntry,
   type NodeNoteKind,
@@ -719,6 +720,18 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
     }
   }
 
+  const branchQuery = `
+    WITH RECURSIVE branch(id) AS (
+      SELECT id FROM nodes WHERE id = ?
+      UNION ALL
+      SELECT nodes.id FROM nodes JOIN branch ON nodes.parent_id = branch.id
+    )`
+
+  const eventSummaries = database.prepare(`
+    SELECT id, event_name AS eventName, state, substr(nullif(summary, ''), 1, 200) AS summary, created_at AS createdAt
+    FROM agent_events WHERE tmux_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 5
+  `)
+
   return {
     getNodeStepDefinitions() {
       return [...nodeStepDefinitions]
@@ -1070,17 +1083,18 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
       return reordered.map((sibling) => ({ ...sibling, updatedAt: now }))
     },
 
+    listBranchSessions(nodeId: string) {
+      const rows = database.prepare(`${branchQuery}
+        SELECT * FROM sessions WHERE node_id IN (SELECT id FROM branch) ORDER BY created_at
+      `).all(nodeId) as Record<string, unknown>[]
+      return rows.map(mapSession)
+    },
+
     deleteNode(id: string) {
       const node = this.getNode(id)
       if (!node) throw new Error('Node not found')
       if (!node.parentId) throw new Error('Workspace root cannot be deleted')
-      const rows = database.prepare(`
-        WITH RECURSIVE branch(id) AS (
-          SELECT id FROM nodes WHERE id = ?
-          UNION ALL
-          SELECT nodes.id FROM nodes JOIN branch ON nodes.parent_id = branch.id
-        ) SELECT id FROM branch
-      `).all(id) as Array<{ id: string }>
+      const rows = database.prepare(`${branchQuery} SELECT id FROM branch`).all(id) as Array<{ id: string }>
       database.prepare('DELETE FROM nodes WHERE id = ?').run(id)
       database.prepare('UPDATE workspaces SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), node.workspaceId)
       return rows.map((row) => row.id)
@@ -1177,6 +1191,10 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
           SELECT id FROM agent_events WHERE tmux_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 80
         )
       `).run(runtimeName, runtimeName)
+    },
+
+    listAgentEventSummaries(runtimeName: string): AgentEventSummary[] {
+      return eventSummaries.all(runtimeName).map((row) => ({ ...row, summary: row.summary ?? undefined })) as AgentEventSummary[]
     },
 
     listAgentEvents(runtimeName: string, limit = 20) {

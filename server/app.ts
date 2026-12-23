@@ -22,6 +22,7 @@ import {
   zellijConfigPath,
   zellijExecutable,
   type MultiplexerAdapters,
+  type RuntimeDiscoverySnapshot,
   type TmuxAdapter,
 } from './sessions.ts'
 import { createStore, StoreValidationError } from './store.ts'
@@ -105,21 +106,6 @@ const attachmentTypes: Record<string, string> = {
 
 function shellQuote(value: string) {
   return `'${value.replace(/'/g, `'"'"'`)}'`
-}
-
-function branchNodeIds(nodes: Array<{ id: string; parentId: string | null }>, rootId: string) {
-  const nodeIds = new Set([rootId])
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const child of nodes) {
-      if (child.parentId && nodeIds.has(child.parentId) && !nodeIds.has(child.id)) {
-        nodeIds.add(child.id)
-        changed = true
-      }
-    }
-  }
-  return nodeIds
 }
 
 export function tmuxPtyFallbackCommand(tmux: string, args: string[]) {
@@ -528,7 +514,7 @@ export function createMuxMapServer(options: ServerOptions) {
   const attachmentsDirectory = attachmentDirectory(options.databasePath, options.attachmentsDirectory)
   let closing = false
   let loggedPtyLifecycleError = false
-  let restartingAll = false
+  let restartingAll: { workspaceId: string; completed: number; total: number } | undefined
 
   function fileNodeReferences(url: URL, filePath?: string): FileNodeReference[] {
     const nodeId = url.searchParams.get('nodeId') || store.getSession(url.searchParams.get('sessionId') ?? '')?.nodeId
@@ -600,10 +586,10 @@ export function createMuxMapServer(options: ServerOptions) {
     for (const [socket, id] of socketSessions) if (id === sessionId) socket.close(restarting ? 1012 : 1000, restarting ? 'Session restarted' : 'Session stopped')
   }
 
-  const restartSession = (sessionId: string) => {
+  const restartSession = async (sessionId: string, snapshot?: RuntimeDiscoverySnapshot) => {
     let session: TerminalSession
     try {
-      session = sessions.restart(sessionId)
+      session = await sessions.restart(sessionId, snapshot)
     } catch (error) {
       if (store.getSession(sessionId)?.status === 'stopped') {
         killSessionPtys(sessionId)
@@ -614,6 +600,17 @@ export function createMuxMapServer(options: ServerOptions) {
     killSessionPtys(sessionId, true)
     lastActivityWrites.delete(sessionId)
     return session
+  }
+
+  async function stopBranch(items: TerminalSession[]) {
+    if (!items.length) return
+    const discover = sessions.batchDiscovery()
+    for (const item of items) {
+      const snapshot = await discover()
+      if (store.getSession(item.id)?.runtimeName !== item.runtimeName) throw new Error('Session changed during branch operation')
+      await sessions.stop(item.id, snapshot)
+      killSessionPtys(item.id)
+    }
   }
 
   const http = createServer(async (request, response) => {
@@ -748,7 +745,14 @@ export function createMuxMapServer(options: ServerOptions) {
           const snapshot = await sessions.freshDiscoverySnapshot()
           const live = sessions.reconcile(new Set(clients.keys()), snapshot.live)
           const graph = store.getWorkspace(workspaceMatch[1])
-          return sendJson(response, 200, { ...graph, sessions: sessions.decorate(graph.sessions, snapshot.inventory, live), orphans: sessions.listOrphans(snapshot.inventory, live, snapshot.selfHosting), selfHosting: sessions.listSelfHosting(snapshot.inventory, live, snapshot.selfHosting), runtime: { platform, terminalBackends: terminalBackendsForPlatform(platform) } })
+          return sendJson(response, 200, {
+            ...graph,
+            restartProgress: restartingAll?.workspaceId === graph.workspace.id ? restartingAll : undefined,
+            sessions: sessions.decorate(graph.sessions, snapshot.inventory, live),
+            orphans: sessions.listOrphans(snapshot.inventory, live, snapshot.selfHosting),
+            selfHosting: sessions.listSelfHosting(snapshot.inventory, live, snapshot.selfHosting),
+            runtime: { platform, terminalBackends: terminalBackendsForPlatform(platform) },
+          })
         }
 
         const recoverWorkspaceAgentsMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/recover-agents$/)
@@ -775,26 +779,31 @@ export function createMuxMapServer(options: ServerOptions) {
         const restartWorkspaceMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/restart-sessions$/)
         if (request.method === 'POST' && restartWorkspaceMatch) {
           if (restartingAll) throw new Error('Session restart is already in progress')
-          restartingAll = true
+          restartingAll = { workspaceId: restartWorkspaceMatch[1], completed: 0, total: 0 }
           try {
-            const snapshot = await sessions.refreshRuntimeDiscovery()
+            const discover = sessions.batchDiscovery()
+            const snapshot = await discover()
             const graph = store.getWorkspace(restartWorkspaceMatch[1])
             const archived = effectiveArchivedNodeIds(graph.nodes)
-            const eligible = sessions.decorate(graph.sessions, snapshot.inventory, snapshot.live).filter((session) =>
-              nodeHasLiveSession(session) && !archived.has(session.nodeId) && !snapshot.selfHosting.has(`${session.backend}:${session.runtimeName}`))
+            const eligible = graph.sessions.filter((session) => nodeHasLiveSession(session) && !archived.has(session.nodeId)
+              && sessions.runtimeExistsInSnapshot(session, snapshot.live) && !snapshot.selfHosting.has(`${session.backend}:${session.runtimeName}`))
+            restartingAll.total = eligible.length
             const restarted: string[] = []
             const failed: Array<{ sessionId: string; error: string }> = []
             for (const [index, session] of eligible.entries()) {
               try {
-                restartSession(session.id)
+                const current = await discover()
+                if (store.getSession(session.id)?.runtimeName !== session.runtimeName) throw new Error('Session changed during restart')
+                await restartSession(session.id, current)
                 restarted.push(session.id)
               } catch (error) {
                 failed.push({ sessionId: session.id, error: error instanceof Error ? error.message : 'Unable to restart session' })
               }
+              restartingAll.completed++
               if (index < eligible.length - 1) await recoverAgentsDelay(recoverAgentsDelayMs)
             }
             return sendJson(response, 200, { restarted, failed })
-          } finally { restartingAll = false }
+          } finally { restartingAll = undefined }
         }
 
         if (request.method === 'GET' && url.pathname === '/api/node-step-definitions') {
@@ -949,15 +958,9 @@ export function createMuxMapServer(options: ServerOptions) {
           const existing = store.getNode(archiveMatch[1])
           if (!existing) throw new Error('Node not found')
           if (!existing.parentId) throw new Error('Workspace root cannot be archived')
-          const graph = store.getWorkspace(existing.workspaceId)
-          const nodeIds = branchNodeIds(graph.nodes, existing.id)
-          const archivedSessionNames: string[] = []
-          for (const session of graph.sessions.filter((session) => nodeIds.has(session.nodeId) && session.status !== 'stopped')) {
-            for (const pty of ptys.get(session.id) ?? []) safePtyKill(pty)
-            ptys.delete(session.id)
-            sessions.stop(session.id)
-            archivedSessionNames.push(session.runtimeName)
-          }
+          const active = store.listBranchSessions(existing.id).filter((session) => session.status !== 'stopped')
+          await stopBranch(active)
+          const archivedSessionNames = active.map((session) => session.runtimeName)
           const node = store.archiveNode(existing.id)
           return sendJson(response, 200, { node, stoppedSessionNames: archivedSessionNames })
         }
@@ -986,16 +989,10 @@ export function createMuxMapServer(options: ServerOptions) {
           if (typeof body.stopSession !== 'boolean') throw new Error('stopSession must be a boolean')
           const node = store.getNode(updateNodeMatch[1])
           if (!node) throw new Error('Node not found')
-          const graph = store.getWorkspace(node.workspaceId)
-          const nodeIds = branchNodeIds(graph.nodes, node.id)
-          const branchSessions = graph.sessions.filter((session) => nodeIds.has(session.nodeId))
-          if (body.stopSession) {
-            for (const session of branchSessions) {
-              for (const pty of ptys.get(session.id) ?? []) safePtyKill(pty)
-              ptys.delete(session.id)
-              sessions.stopRuntime(session.backend, session.runtimeName)
-            }
-          }
+          if (!node.parentId) throw new Error('Workspace root cannot be deleted')
+          const branchSessions = store.listBranchSessions(node.id)
+          if (body.stopSession) await stopBranch(branchSessions)
+          for (const session of branchSessions) sessions.assertIdle(session.runtimeName)
           const deletedNodeIds = store.deleteNode(node.id)
           return sendJson(response, 200, {
             deletedNodeIds,
@@ -1012,20 +1009,22 @@ export function createMuxMapServer(options: ServerOptions) {
         if (request.method === 'POST' && url.pathname === '/api/sessions/stop-orphan') {
           const body = await readJson(request)
           if (!['tmux', 'zellij'].includes(String(body.backend)) || typeof body.runtimeName !== 'string') throw new Error('backend and runtimeName are required')
-          sessions.stopRuntime(body.backend as TerminalBackend, body.runtimeName)
+          await sessions.stopRuntime(body.backend as TerminalBackend, body.runtimeName)
           return sendJson(response, 200, { stopped: body.runtimeName })
         }
 
         const stopMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/stop$/)
         if (request.method === 'POST' && stopMatch) {
+          const session = await sessions.stop(stopMatch[1])
           killSessionPtys(stopMatch[1])
-          return sendJson(response, 200, { session: sessions.stop(stopMatch[1]) })
+          return sendJson(response, 200, { session })
         }
 
         const suspendMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/suspend$/)
         if (request.method === 'POST' && suspendMatch) {
+          const session = await sessions.suspend(suspendMatch[1])
           killSessionPtys(suspendMatch[1])
-          return sendJson(response, 200, { session: sessions.suspend(suspendMatch[1]) })
+          return sendJson(response, 200, { session })
         }
 
         if (request.method === 'POST' && url.pathname === '/api/sessions/auto-suspend') {
@@ -1033,7 +1032,8 @@ export function createMuxMapServer(options: ServerOptions) {
           const maxActive = Number(body.maxActive)
           if (!Number.isInteger(maxActive) || maxActive < 1 || maxActive > 50) throw new Error('maxActive must be an integer between 1 and 50')
           if (body.keepSessionId !== undefined && typeof body.keepSessionId !== 'string') throw new Error('keepSessionId must be a string')
-          const suspended = sessions.autoSuspend(maxActive, body.keepSessionId)
+          if (restartingAll) return sendJson(response, 200, { sessions: [] })
+          const suspended = await sessions.autoSuspend(maxActive, body.keepSessionId)
           for (const session of suspended) killSessionPtys(session.id)
           return sendJson(response, 200, { sessions: suspended })
         }
@@ -1068,9 +1068,7 @@ export function createMuxMapServer(options: ServerOptions) {
         const restartMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/restart$/)
         if (request.method === 'POST' && restartMatch) {
           if (restartingAll) throw new Error('Session restart is already in progress')
-          await sessions.refreshRuntimeDiscovery()
-          if (restartingAll) throw new Error('Session restart is already in progress')
-          return sendJson(response, 200, { session: restartSession(restartMatch[1]) })
+          return sendJson(response, 200, { session: await restartSession(restartMatch[1]) })
         }
 
         const acknowledgeMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/agent\/read$/)

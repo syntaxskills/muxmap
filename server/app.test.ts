@@ -906,12 +906,14 @@ test('file uploads return readable host paths, preserve bytes and safely serve i
 test('archive stops branch terminal sessions while restore keeps them stopped', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-archive-api-')))
   const tmux = fakeTmux()
+  let discoveries = 0
   const server = createMuxMapServer({
     databasePath: ':memory:',
     allowedRoots: [root],
     platform: 'linux',
     token: 'test-token',
     tmux,
+    processReaderAsync: async () => { discoveries++; return [] },
     ptyFactory: fakePtyFactory({ writes: [], resizes: [], kills: [] }),
   })
 
@@ -934,8 +936,10 @@ test('archive stops branch terminal sessions while restore keeps them stopped', 
       method: 'POST', headers, body: JSON.stringify({ backend: 'tmux', cwd: root }),
     }).then((response) => response.json()) as { session: { id: string; runtimeName: string } }
 
+    discoveries = 0
     const archivedResponse = await fetch(`${base}/api/nodes/${created.id}/archive`, { method: 'POST', headers, body: '{}' })
     assert.equal(archivedResponse.status, 200)
+    assert.equal(discoveries, 1, 'the whole branch shares a single process scan')
     const archived = await archivedResponse.json() as { node: { archivedAt?: string }; stoppedSessionNames: string[] }
     assert.ok(archived.node.archivedAt)
     assert.deepEqual(archived.stoppedSessionNames.sort(), [attached.session.runtimeName, childAttached.session.runtimeName].sort())
@@ -958,7 +962,7 @@ test('archive stops branch terminal sessions while restore keeps them stopped', 
   }
 })
 
-test('workspace polling cannot stop a new terminal using discovery from before its creation', async () => {
+test('workspace polling cannot stop a new terminal using discovery from before its creation', async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-startup-race-')))
   const tmux = fakeTmux()
   let holdDiscovery = false
@@ -1014,7 +1018,9 @@ test('workspace polling cannot stop a new terminal using discovery from before i
     assert.equal(ready.sessions.find((item) => item.id === latest.id)?.status, 'running')
     assert.equal(ready.sessions.find((item) => item.id === latest.id)?.runtimeExists, true)
     const reads = discoveries
+    const writes = t.mock.method(server.store, 'updateSessionStatus')
     await fetch(`${base}/api/workspaces/default`, { headers })
+    assert.equal(writes.mock.callCount(), 0, 'unchanged polls must not rewrite every session or renew updatedAt')
     assert.equal(discoveries, reads, 'unchanged workspace polls still reuse the discovery cache')
 
     await fetch(`${base}/api/sessions/${latest.id}/stop`, { method: 'POST', headers, body: '{}' })
@@ -2077,6 +2083,50 @@ test('bulk agent recovery resumes only missing active sessions sequentially', as
   } finally {
     await server.close()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace stays usable between stopping and recreating a terminal during a batch restart', async () => {
+  const tmux = fakeTmux()
+  let resume = () => {}
+  let creating = false
+  tmux.createAsync = async (name) => {
+    creating = true
+    await new Promise<void>((resolve) => { resume = resolve })
+    tmux.live.add(name)
+  }
+  tmux.stopAsync = async (name) => { tmux.live.delete(name) }
+  const server = createMuxMapServer({
+    databasePath: ':memory:', allowedRoots: [process.cwd()], tmux, platform: 'linux',
+    processReaderAsync: async () => [], recoverAgentsDelayMs: 0,
+  })
+  try {
+    const { port } = await server.listen(0)
+    const base = `http://127.0.0.1:${port}`
+    const cookie = (await fetch(base + '/api/auth')).headers.get('set-cookie')!.split(';')[0]
+    const headers = { cookie, origin: base, 'content-type': 'application/json' }
+    const post = (path: string) => fetch(base + path, { method: 'POST', headers, body: '{}' })
+    for (const title of ['First', 'Second']) {
+      const node = server.store.createNode('default', { title, type: 'terminal', parentId: 'workspace', repoPath: process.cwd() })
+      assert.equal((await post(`/api/nodes/${node.id}/session`)).status, 201)
+    }
+    const [first, second] = server.store.listSessions()
+    const batch = post('/api/workspaces/default/restart-sessions')
+    await eventually(() => creating)
+    assert.equal(tmux.live.has(first.runtimeName), false)
+    assert.equal((await post(`/api/sessions/${first.id}/stop`)).status, 400)
+    assert.equal((await post(`/api/sessions/${second.id}/stop`)).status, 200)
+    const graph = await fetch(base + '/api/workspaces/default', { headers }).then((response) => response.json())
+    assert.equal(graph.restartProgress.total, 2)
+    assert.equal(graph.sessions[0].runtimeExists, true)
+    assert.notEqual(graph.sessions[0].status, 'stopped')
+    assert.equal(graph.sessions[1].status, 'stopped')
+    resume()
+    assert.deepEqual((await (await batch).json()).restarted, [first.id])
+    assert.deepEqual([...tmux.live], [first.runtimeName])
+  } finally {
+    resume()
+    await server.close()
   }
 })
 

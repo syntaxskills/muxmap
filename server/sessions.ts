@@ -4,9 +4,9 @@ import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { accessSync, constants, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
-import type { AgentActivity, AgentEventLogEntry, AgentEventSummary, AgentKind, TerminalBackend, TerminalSession } from '../src/model.ts'
+import type { AgentActivity, AgentKind, TerminalBackend, TerminalSession } from '../src/model.ts'
 import type { WorkspaceStore } from './store.ts'
-import { agentActivityFromEvent, agentEventSubmitsInput, detectAgentKind, detectMuxMapHost, readProcesses, readProcessesAsync, shouldPreserveAgentState, type ProcessInfo } from './agents.ts'
+import { agentActivityFromEvent, agentEventSubmitsInput, detectAgentKind, detectMuxMapHost, indexProcesses, readProcesses, readProcessesAsync, shouldPreserveAgentState, type ProcessInfo } from './agents.ts'
 import { platformLabel, terminalBackendsForPlatform, type RuntimePlatform } from '../src/settings.ts'
 import { canAcknowledgeAgentOnOpen } from '../src/agentStaleness.ts'
 
@@ -18,7 +18,10 @@ export type MultiplexerAdapter = {
   list(): string[]
   listAsync?(): Promise<string[]>
   create(name: string, cwd: string, command?: string[], sessionEnv?: Record<string, string>): void
+  createAsync?(name: string, cwd: string, command?: string[], sessionEnv?: Record<string, string>): Promise<void>
   stop(name: string): void
+  stopAsync?(name: string): Promise<void>
+  currentWorkingDirectoryAsync?(name: string): Promise<string | undefined>
   currentWorkingDirectory?(name: string): string | undefined
   panes?(): MultiplexerPane[]
   panesAsync?(): Promise<MultiplexerPane[]>
@@ -150,16 +153,16 @@ export function tmuxNewSessionArgs(name: string, cwd: string, command?: string[]
   return defaultTmuxArgs('new-session', '-d', '-s', name, '-c', cwd, ...envArgs, ...(command ?? []))
 }
 
-function spawnText(command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string } = {}) {
+function spawnText(command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; timeout?: number } = {}) {
   return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
-    child.on('error', () => resolve({ status: 1, stdout, stderr }))
+    child.on('error', (error) => resolve({ status: 1, stdout, stderr: error.message }))
     child.on('close', (status) => resolve({ status, stdout, stderr }))
   })
 }
@@ -188,8 +191,22 @@ export const realTmux: MultiplexerAdapter = {
     const result = spawnSync(tmuxExecutable(), tmuxNewSessionArgs(name, cwd, command, sessionEnv), { encoding: 'utf8', env: defaultTmuxEnv() })
     if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to create tmux session')
   },
+  async createAsync(name, cwd, command, sessionEnv) {
+    const result = await spawnText(tmuxExecutable(), tmuxNewSessionArgs(name, cwd, command, sessionEnv), { env: defaultTmuxEnv(), timeout: 15000 })
+    if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to create tmux session')
+  },
+  async stopAsync(name) {
+    const result = await spawnText(tmuxExecutable(), defaultTmuxArgs('kill-session', '-t', `=${name}`), { env: defaultTmuxEnv(), timeout: 15000 })
+    if (result.status !== 0 && !/can't find session:|no server running|error connecting to .*No such file/.test(result.stderr)) {
+      throw new Error(result.stderr.trim() || 'Unable to stop tmux session')
+    }
+  },
+  async currentWorkingDirectoryAsync(name) {
+    const result = await spawnText(tmuxExecutable(), defaultTmuxArgs('display-message', '-p', '-t', `=${name}:`, '#{pane_current_path}'), { env: defaultTmuxEnv(), timeout: 5000 })
+    return result.status === 0 ? result.stdout.trim() || undefined : undefined
+  },
   stop(name) {
-    const result = spawnSync(tmuxExecutable(), defaultTmuxArgs('kill-session', '-t', name), { encoding: 'utf8', env: defaultTmuxEnv() })
+    const result = spawnSync(tmuxExecutable(), defaultTmuxArgs('kill-session', '-t', `=${name}`), { encoding: 'utf8', env: defaultTmuxEnv() })
     if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to stop tmux session')
   },
   currentWorkingDirectory(name) {
@@ -262,6 +279,10 @@ export const realZellij: MultiplexerAdapter = {
     if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to create Zellij session. Install Zellij 0.44.3 or newer.')
     if (process.platform !== 'win32' && !this.exists(name)) throw new Error('Zellij reported success but the session did not start')
   },
+  async stopAsync(name) {
+    const result = await spawnText(zellijExecutable(), ['kill-session', name], { env: defaultZellijEnv(), timeout: 15000 })
+    if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to stop Zellij session')
+  },
   stop(name) {
     const result = spawnSync(zellijExecutable(), ['kill-session', name], { encoding: 'utf8', env: defaultZellijEnv() })
     if (result.status !== 0) throw new Error(result.stderr.trim() || 'Unable to stop Zellij session')
@@ -303,16 +324,6 @@ export function agentResumeCommand(activity: AgentActivity) {
     const session = activity.externalSessionPath ?? activity.externalSessionId
     if (session) return ['pi', '--session', session]
   }
-}
-
-export function compactAgentEvents(events: AgentEventLogEntry[], limit = 5): AgentEventSummary[] {
-  return events.slice(0, limit).map((event) => ({
-    id: event.id,
-    eventName: event.eventName,
-    state: event.state,
-    summary: event.summary ? event.summary.slice(0, 200) : undefined,
-    createdAt: event.createdAt,
-  }))
 }
 
 function nodeSuffix(nodeId: string) {
@@ -360,19 +371,25 @@ export function createSessionManager(
     return new Map(entries)
   }
 
+  function runtimeInventory(processes: ProcessInfo[], panes: (MultiplexerPane & { backend: TerminalBackend })[]) {
+    const treeFor = indexProcesses(processes)
+    const inventory = new Map<string, AgentKind>()
+    const selfHosting = new Set<string>()
+    for (const pane of panes) {
+      const tree = treeFor(pane.pid)
+      const kind = detectAgentKind(tree)
+      if (kind) inventory.set(pane.runtimeName, kind)
+      if (pane.runtimeName.startsWith('muxmap') && detectMuxMapHost(tree)) selfHosting.add(`${pane.backend}:${pane.runtimeName}`)
+    }
+    return { inventory, selfHosting }
+  }
+
   function buildRuntimeDiscoverySnapshot(): RuntimeDiscoverySnapshot {
     const processes = processReader()
     const panes = Object.values(adapters).flatMap((adapter) => adapter
       ? (adapter.panes?.() ?? []).map((pane) => ({ ...pane, backend: adapter.backend }))
       : [])
-    const inventory = new Map(panes.flatMap((pane) => {
-      const kind = detectAgentKind(pane.pid, processes)
-      return kind ? [[pane.runtimeName, kind] as const] : []
-    }))
-    const selfHosting = new Set(panes
-      .filter((pane) => pane.runtimeName.startsWith('muxmap') && detectMuxMapHost(pane.pid, processes))
-      .map((pane) => `${pane.backend}:${pane.runtimeName}`))
-    return { inventory, selfHosting, live: uncachedRuntimeSnapshot() }
+    return { ...runtimeInventory(processes, panes), live: uncachedRuntimeSnapshot() }
   }
 
   async function buildRuntimeDiscoverySnapshotAsync(): Promise<RuntimeDiscoverySnapshot> {
@@ -382,23 +399,16 @@ export function createSessionManager(
       : []))
     const livePromise = uncachedRuntimeSnapshotAsync()
     const [processes, panesByAdapter, live] = await Promise.all([processesPromise, panesPromise, livePromise])
-    const panes = panesByAdapter.flat()
-    const inventory = new Map(panes.flatMap((pane) => {
-      const kind = detectAgentKind(pane.pid, processes)
-      return kind ? [[pane.runtimeName, kind] as const] : []
-    }))
-    const selfHosting = new Set(panes
-      .filter((pane) => pane.runtimeName.startsWith('muxmap') && detectMuxMapHost(pane.pid, processes))
-      .map((pane) => `${pane.backend}:${pane.runtimeName}`))
-    return { inventory, selfHosting, live }
+    return { ...runtimeInventory(processes, panesByAdapter.flat()), live }
   }
 
+  const discoveryTtlMs = 2500
   const asyncRuntimeDiscovery = asyncDiscoveryAvailable
-    ? createStaleWhileRevalidateCache(buildRuntimeDiscoverySnapshotAsync, emptyDiscoverySnapshot(), 2500, options.clock)
+    ? createStaleWhileRevalidateCache(buildRuntimeDiscoverySnapshotAsync, emptyDiscoverySnapshot(), discoveryTtlMs, options.clock)
     : undefined
   const syncRuntimeDiscovery = asyncDiscoveryAvailable
     ? undefined
-    : createShortTtlCache(buildRuntimeDiscoverySnapshot, 2500, options.clock)
+    : createShortTtlCache(buildRuntimeDiscoverySnapshot, discoveryTtlMs, options.clock)
   const invalidateRuntimeDiscovery = () => {
     asyncRuntimeDiscovery?.invalidate()
     syncRuntimeDiscovery?.invalidate()
@@ -420,6 +430,21 @@ export function createSessionManager(
     return syncRuntimeDiscovery!.get()
   }
 
+  // Mutations invalidate the workspace cache immediately. Other targets in the same
+  // batch can share the initial scan, but long queues still need fresh host checks.
+  function batchDiscovery() {
+    const now = options.clock ?? Date.now
+    let snapshot: RuntimeDiscoverySnapshot | undefined
+    let expires = 0
+    return async () => {
+      if (!snapshot || now() >= expires) {
+        snapshot = await refreshRuntimeDiscovery()
+        expires = now() + discoveryTtlMs
+      }
+      return snapshot
+    }
+  }
+
   function agentInventory() {
     return discoverySnapshot().inventory
   }
@@ -435,8 +460,8 @@ export function createSessionManager(
     return saved?.kind === kind ? saved : { kind, state: 'unavailable' }
   }
 
-  function assertNotSelfHosting(backend: TerminalBackend, runtimeName: string) {
-    if (selfHostingInventory().has(`${backend}:${runtimeName}`)) throw new Error('This session is hosting MuxMap and cannot be managed here')
+  function assertNotSelfHosting(backend: TerminalBackend, runtimeName: string, hosts = selfHostingInventory()) {
+    if (hosts.has(`${backend}:${runtimeName}`)) throw new Error('This session is hosting MuxMap and cannot be managed here')
   }
 
   function runtimeExists(session: TerminalSession) {
@@ -487,12 +512,48 @@ export function createSessionManager(
     }
   }
 
+  const changing = new Set<string>()
+
+  function assertIdle(runtimeName: string) {
+    if (changing.has(runtimeName)) throw new Error('Session change is already in progress')
+  }
+
+  async function changeRuntime<T>(runtimeName: string, change: () => Promise<T>) {
+    assertIdle(runtimeName)
+    changing.add(runtimeName)
+    try {
+      return await change()
+    } finally {
+      changing.delete(runtimeName)
+      invalidateRuntimeDiscovery()
+    }
+  }
+
+  async function killRuntime(backend: TerminalBackend, runtimeName: string, snapshot: RuntimeDiscoverySnapshot) {
+    assertNotSelfHosting(backend, runtimeName, snapshot.selfHosting)
+    const adapter = adapterFor(backend)
+    if (snapshot.live.get(backend)?.has(runtimeName) || runtimePlatform === 'win32' && backend === 'zellij') {
+      if (adapter.stopAsync) await adapter.stopAsync(runtimeName)
+      else adapter.stop(runtimeName)
+    }
+  }
+
+  async function stopSession(id: string, status: 'stopped' | 'suspended', snapshot?: RuntimeDiscoverySnapshot) {
+    const session = store.getSession(id)
+    if (!session) throw new Error('Session not found')
+    return changeRuntime(session.runtimeName, async () => {
+      await killRuntime(session.backend, session.runtimeName, snapshot ?? await refreshRuntimeDiscovery())
+      return store.updateSessionStatus(id, status)
+    })
+  }
+
   return {
     attach(nodeId: string, requestedCwd?: string, requestedBackend = selectedDefaultBackend): TerminalSession {
       const node = store.getNode(nodeId)
       if (!node) throw new Error('Node not found')
       const cwd = safePath(requestedCwd ?? node.repoPath, allowedRoots)
       const existing = store.getSessionByNode(nodeId)
+      if (existing) assertIdle(existing.runtimeName)
       const backend = existing?.backend ?? requestedBackend
       const adapter = adapterFor(backend)
       const label = node.jiraKey ?? node.title.toLowerCase().replace(/\s+/g, '-')
@@ -526,6 +587,7 @@ export function createSessionManager(
       if (!node) throw new Error('Node not found')
       const cwd = safePath(requestedCwd ?? node.repoPath, allowedRoots)
       const existing = store.getSessionByNode(nodeId)
+      if (existing) assertIdle(existing.runtimeName)
       const backend = requestedBackend
       const adapter = adapterFor(backend)
       const label = node.jiraKey ?? node.title.toLowerCase().replace(/\s+/g, '-')
@@ -561,7 +623,7 @@ export function createSessionManager(
     },
 
     canAttach(session: TerminalSession) {
-      if (['stopped', 'suspended'].includes(session.status)) return false
+      if (changing.has(session.runtimeName) || ['stopped', 'suspended'].includes(session.status)) return false
       const cachedRuntimeExists = runtimeExistsInCachedSnapshot(session)
       return cachedRuntimeExists ?? true
     },
@@ -580,7 +642,6 @@ export function createSessionManager(
     },
 
     markRunning(id: string) {
-      invalidateRuntimeDiscovery()
       return store.updateSessionStatus(id, 'running')
     },
 
@@ -589,57 +650,58 @@ export function createSessionManager(
       return store.updateSessionStatus(id, 'detached')
     },
 
-    stop(id: string) {
-      invalidateRuntimeDiscovery()
-      const session = store.getSession(id)
-      if (!session) throw new Error('Session not found')
-      assertNotSelfHosting(session.backend, session.runtimeName)
-      const adapter = adapterFor(session.backend)
-      if (adapter.exists(session.runtimeName) || runtimePlatform === 'win32' && session.backend === 'zellij') {
-        adapter.stop(session.runtimeName)
-        invalidateRuntimeDiscovery()
-      }
-      return store.updateSessionStatus(id, 'stopped')
+    assertIdle,
+
+    stop(id: string, snapshot?: RuntimeDiscoverySnapshot) {
+      return stopSession(id, 'stopped', snapshot)
     },
 
-    suspend(id: string) {
-      invalidateRuntimeDiscovery()
-      const session = store.getSession(id)
-      if (!session) throw new Error('Session not found')
-      assertNotSelfHosting(session.backend, session.runtimeName)
-      const adapter = adapterFor(session.backend)
-      if (adapter.exists(session.runtimeName) || runtimePlatform === 'win32' && session.backend === 'zellij') {
-        adapter.stop(session.runtimeName)
-        invalidateRuntimeDiscovery()
-      }
-      return store.updateSessionStatus(id, 'suspended')
+    suspend(id: string, snapshot?: RuntimeDiscoverySnapshot) {
+      return stopSession(id, 'suspended', snapshot)
     },
 
     recoverCodex(id: string) {
       return this.recoverAgent(id, 'codex')
     },
 
-    restart(id: string) {
-      invalidateRuntimeDiscovery()
+    async restart(id: string, snapshot?: RuntimeDiscoverySnapshot) {
       const session = store.getSession(id)
       if (!session) throw new Error('Session not found')
       if (['stopped', 'suspended'].includes(session.status)) throw new Error('Only active sessions can be restarted. Use Resume instead.')
-      const activity = agentFor(session.runtimeName, agentInventory())
-      const command = activity ? agentResumeCommand(activity) : undefined
-      if (activity && (!command || session.backend !== 'tmux')) throw new Error(`Cannot resume ${activity.kind}: saved resume metadata and a tmux session are required`)
-      const cwd = safePath(this.currentWorkingDirectory(id) ?? session.cwd, allowedRoots)
-      const adapter = adapterFor(session.backend)
-      this.stop(id)
-      store.preserveSessionActivity(id)
-      adapter.create(session.runtimeName, cwd, command, session.backend === 'tmux' ? contextEnv(session.nodeId, session.id) : undefined)
-      invalidateRuntimeDiscovery()
-      return store.upsertSession({ ...store.getSession(id)!, cwd, status: 'running' })
+      const { runtimeName, backend } = session
+      return changeRuntime(runtimeName, async () => {
+        const discovery = snapshot ?? await refreshRuntimeDiscovery()
+        const activity = agentFor(runtimeName, discovery.inventory)
+        const command = activity ? agentResumeCommand(activity) : undefined
+        if (activity && (!command || backend !== 'tmux')) throw new Error(`Cannot resume ${activity.kind}: saved resume metadata and a tmux session are required`)
+        const adapter = adapterFor(backend)
+        let cwd = session.cwd
+        try {
+          const current = adapter.currentWorkingDirectoryAsync
+            ? await adapter.currentWorkingDirectoryAsync(runtimeName)
+            : adapter.currentWorkingDirectory?.(runtimeName)
+          if (current) cwd = safePath(current, allowedRoots)
+        } catch { /* Fall back to the saved directory. */ }
+        cwd = safePath(cwd, allowedRoots)
+        await killRuntime(backend, runtimeName, discovery)
+        store.preserveSessionActivity(id)
+        const env = backend === 'tmux' ? contextEnv(session.nodeId, id) : undefined
+        try {
+          if (adapter.createAsync) await adapter.createAsync(runtimeName, cwd, command, env)
+          else adapter.create(runtimeName, cwd, command, env)
+        } catch (error) {
+          store.updateSessionStatus(id, 'stopped')
+          throw error
+        }
+        return store.upsertSession({ ...store.getSession(id)!, cwd, status: 'running' })
+      })
     },
 
     recoverAgent(id: string, requestedKind?: Exclude<AgentKind, 'ssh'>) {
       invalidateRuntimeDiscovery()
       const session = store.getSession(id)
       if (!session) throw new Error('Session not found')
+      assertIdle(session.runtimeName)
       const activity = store.getAgentActivity(session.runtimeName)
       if (!activity || activity.kind === 'ssh') throw new Error('Agent session metadata is not available')
       if (requestedKind && activity.kind !== requestedKind) throw new Error(`${requestedKind} session metadata is not available`)
@@ -659,20 +721,17 @@ export function createSessionManager(
       })
     },
 
-    stopRuntime(backend: TerminalBackend, runtimeName: string) {
-      invalidateRuntimeDiscovery()
+    async stopRuntime(backend: TerminalBackend, runtimeName: string) {
       if (!runtimeName.startsWith('muxmap')) throw new Error('Only muxmap sessions can be managed')
-      assertNotSelfHosting(backend, runtimeName)
-      const adapter = adapterFor(backend)
-      if (adapter.exists(runtimeName) || runtimePlatform === 'win32' && backend === 'zellij') {
-        adapter.stop(runtimeName)
-        invalidateRuntimeDiscovery()
-      }
-      const tracked = store.getSessionByRuntimeName(runtimeName)
-      if (tracked?.backend === backend) store.updateSessionStatus(tracked.id, 'stopped')
+      await changeRuntime(runtimeName, async () => {
+        await killRuntime(backend, runtimeName, await refreshRuntimeDiscovery())
+        const tracked = store.getSessionByRuntimeName(runtimeName)
+        if (tracked?.backend === backend) store.updateSessionStatus(tracked.id, 'stopped')
+      })
     },
 
     runtimeSnapshot,
+    runtimeExistsInSnapshot,
 
     decorate(items: TerminalSession[], inventory = agentInventory(), live = runtimeSnapshot()) {
       const now = options.clock?.() ?? Date.now()
@@ -682,8 +741,8 @@ export function createSessionManager(
         if (agent?.kind === 'codex' && agent.state === 'needs_input' && now - Date.parse(agent.since ?? '') < 5000) {
           agent = { ...agent, notificationPending: true }
         }
-        const exists = runtimeExistsInSnapshot(session, live)
-        const agentEvents = compactAgentEvents(store.listAgentEvents(session.runtimeName, 5))
+        const exists = changing.has(session.runtimeName) || runtimeExistsInSnapshot(session, live)
+        const agentEvents = store.listAgentEventSummaries(session.runtimeName)
         const recoverableAgent = canRecoverAgent(session, agent, exists)
         return { ...session, ...(agent ? { agent } : {}), ...(agentEvents.length > 0 ? { agentEvents } : {}), runtimeExists: exists, canRecoverCodex: agent?.kind === 'codex' && recoverableAgent, canRecoverAgent: recoverableAgent, canBulkRecoverAgent: recoverableAgent && session.status !== 'stopped' && session.status !== 'suspended' }
       })
@@ -717,15 +776,17 @@ export function createSessionManager(
     discoverySnapshot,
 
     freshDiscoverySnapshot,
+    batchDiscovery,
 
     refreshRuntimeDiscovery,
 
     invalidateRuntimeDiscovery,
 
-    autoSuspend(maxActive: number, keepSessionId?: string) {
+    async autoSuspend(maxActive: number, keepSessionId?: string) {
       const limit = Math.max(1, Math.floor(maxActive))
-      const inventory = agentInventory()
-      const live = runtimeSnapshot()
+      const discover = batchDiscovery()
+      const snapshot = await discover()
+      const { inventory, live } = snapshot
       const sessions = store.listSessions()
       const liveSessions = sessions.filter((session) => (
         session.status !== 'stopped'
@@ -736,14 +797,21 @@ export function createSessionManager(
       if (excess <= 0) return []
       const protectedAgentStates = new Set<AgentActivity['state']>(['working', 'delegated', 'needs_input'])
       const candidates = liveSessions
-        .filter((session) => session.id !== keepSessionId)
+        .filter((session) => session.id !== keepSessionId && !changing.has(session.runtimeName) && !snapshot.selfHosting.has(`${session.backend}:${session.runtimeName}`))
         .filter((session) => !protectedAgentStates.has(agentFor(session.runtimeName, inventory)?.state ?? 'read'))
         .sort((a, b) => (a.lastActivityAt ?? a.lastAttachedAt ?? a.updatedAt ?? a.createdAt).localeCompare(b.lastActivityAt ?? b.lastAttachedAt ?? b.updatedAt ?? b.createdAt))
         .slice(0, excess)
-      return candidates.flatMap((session) => {
-        const suspended = this.suspend(session.id)
-        return suspended ? [suspended] : []
-      })
+      const suspended: TerminalSession[] = []
+      for (const session of candidates) {
+        const latest = await discover()
+        const current = store.getSession(session.id)
+        if (current?.runtimeName !== session.runtimeName || current.status === 'stopped' || current.status === 'suspended') continue
+        if (current.lastActivityAt !== session.lastActivityAt || changing.has(session.runtimeName)) continue
+        if (protectedAgentStates.has(agentFor(session.runtimeName, latest.inventory)?.state ?? 'read')) continue
+        const result = await this.suspend(session.id, latest)
+        if (result) suspended.push(result)
+      }
+      return suspended
     },
 
     recordAgentEvent(locator: AgentLocator, kind: Exclude<AgentKind, 'ssh'>, event: Record<string, unknown>, now = new Date().toISOString()) {
@@ -802,6 +870,7 @@ export function createSessionManager(
     },
 
     adopt(nodeId: string, backend: TerminalBackend, runtimeName: string) {
+      assertIdle(runtimeName)
       invalidateRuntimeDiscovery()
       const adapter = adapterFor(backend)
       if (!runtimeName.startsWith('muxmap') || !adapter.exists(runtimeName)) throw new Error('MuxMap terminal session not found')
@@ -809,6 +878,7 @@ export function createSessionManager(
       const node = store.getNode(nodeId)
       if (!node) throw new Error('Node not found')
       const existing = store.getSessionByNode(nodeId)
+      if (existing) assertIdle(existing.runtimeName)
       if (existing && existing.status !== 'stopped') throw new Error('Node already has a terminal session')
       const cwd = safePath(node.repoPath, allowedRoots)
       return store.upsertSession({
@@ -827,6 +897,7 @@ export function createSessionManager(
     reconcile(activeSessionIds = new Set<string>(), live = runtimeSnapshot()) {
       const inventory = agentInventory()
       for (const session of store.listSessions()) {
+        if (changing.has(session.runtimeName)) continue
         const running = live.get(session.backend)?.has(session.runtimeName)
         const recoverableMissing = !running
           && session.status !== 'stopped'
@@ -837,7 +908,7 @@ export function createSessionManager(
           : recoverableMissing ? session.status
           : session.status === 'suspended' ? 'suspended'
             : runtimePlatform === 'win32' && session.backend === 'zellij' && session.status !== 'stopped' ? 'detached' : 'stopped'
-        store.updateSessionStatus(session.id, status)
+        if (session.status !== status) store.updateSessionStatus(session.id, status)
       }
       return live
     },

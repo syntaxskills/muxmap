@@ -45,19 +45,29 @@ function parseProcessList(output: string): ProcessInfo[] {
   })
 }
 
-export function detectAgentKind(panePid: number, processes: ProcessInfo[]): AgentKind | undefined {
-  const descendants = new Set([panePid])
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const process of processes) {
-      if (descendants.has(process.ppid) && !descendants.has(process.pid)) {
-        descendants.add(process.pid)
-        changed = true
-      }
-    }
+export function indexProcesses(processes: ProcessInfo[]) {
+  const byPid = new Map<number, ProcessInfo>()
+  const children = new Map<number, number[]>()
+  for (const process of processes) {
+    byPid.set(process.pid, process)
+    const siblings = children.get(process.ppid) ?? []
+    siblings.push(process.pid)
+    children.set(process.ppid, siblings)
   }
-  const targets = processes.filter((process) => descendants.has(process.pid)).flatMap((process) => {
+  return (panePid: number) => {
+    const descendants = new Set([panePid])
+    const tree: ProcessInfo[] = []
+    for (const pid of descendants) {
+      const process = byPid.get(pid)
+      if (process) tree.push(process)
+      for (const child of children.get(pid) ?? []) descendants.add(child)
+    }
+    return tree
+  }
+}
+
+export function detectAgentKind(processes: ProcessInfo[]): AgentKind | undefined {
+  const targets = processes.flatMap((process) => {
     const tokens = process.command.trim().split(/\s+/)
     const executable = tokens[0]?.split('/').pop()?.toLowerCase()
     if (!executable) return []
@@ -76,20 +86,8 @@ export function detectAgentKind(panePid: number, processes: ProcessInfo[]): Agen
   if (targets.some((target) => target.split('/').pop() === 'ssh')) return 'ssh'
 }
 
-export function detectMuxMapHost(panePid: number, processes: ProcessInfo[]) {
-  const descendants = new Set([panePid])
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const process of processes) {
-      if (descendants.has(process.ppid) && !descendants.has(process.pid)) {
-        descendants.add(process.pid)
-        changed = true
-      }
-    }
-  }
+export function detectMuxMapHost(processes: ProcessInfo[]) {
   return processes.some((process) => {
-    if (!descendants.has(process.pid)) return false
     const command = process.command.toLowerCase()
     return /\b(server\/index\.ts|server\/app\.ts|server\/index\.js|server\/app\.js|scripts\/dev\.mjs)\b/.test(command)
       || /\bmuxmap\b/.test(command) && /\b(vite|server\/index|server\/app|scripts\/dev)\b/.test(command)

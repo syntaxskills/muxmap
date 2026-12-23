@@ -32,30 +32,28 @@ function boundedNumber(value: number | undefined, fallback: number, min: number,
 }
 
 export function activityStaleness(
-  timestamp: string | undefined,
   allTimestamps: Array<string | undefined>,
   now = Date.now(),
   options: ActivityStalenessOptions = {},
-): ActivityStaleness {
-  if (options.enabled === false) return 'fresh'
-  if (!timestamp) return 'fresh'
-  const then = Date.parse(timestamp)
-  if (!Number.isFinite(then) || then >= now) return 'fresh'
+): (timestamp: string | undefined) => ActivityStaleness {
+  if (options.enabled === false) return () => 'fresh'
   const inactiveAfterMs = boundedNumber(options.inactiveAfterHours, defaultInactiveAfterHours, 1, 720) * hourMs
-  if (now - then < inactiveAfterMs) return 'fresh'
 
   const ranked = allTimestamps
     .map((value) => value ? Date.parse(value) : NaN)
     .filter((value) => Number.isFinite(value) && value <= now)
     .sort((a, b) => a - b)
-  if (ranked.length < 2) return 'fresh'
+  if (ranked.length < 2) return () => 'fresh'
 
   const oldestPercent = boundedNumber(options.oldestPercent, defaultOldestPercent, 1, 100)
   const dimmedCount = Math.max(1, Math.floor(ranked.length * (oldestPercent / 100)))
   const newestDimmedTimestamp = ranked[dimmedCount - 1]
-  if (then > newestDimmedTimestamp) return 'fresh'
 
   const deepestStaleCount = Math.max(1, Math.floor(dimmedCount / 2))
   const newestStaleTimestamp = ranked[deepestStaleCount - 1]
-  return then <= newestStaleTimestamp ? 'stale' : 'aging'
+  return (timestamp) => {
+    const then = timestamp ? Date.parse(timestamp) : NaN
+    if (!Number.isFinite(then) || now - then < inactiveAfterMs || then > newestDimmedTimestamp) return 'fresh'
+    return then <= newestStaleTimestamp ? 'stale' : 'aging'
+  }
 }

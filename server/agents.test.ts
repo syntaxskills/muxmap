@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { addCommandHooks, agentActivityFromEvent, agentSessionInfoFromEvent, detectAgentKind, detectMuxMapHost, isMuxMapAgentHookCommand, shouldPreserveAgentState, type AgentTranscriptFs, type ProcessInfo } from './agents.ts'
+import { addCommandHooks, agentActivityFromEvent, agentSessionInfoFromEvent, detectAgentKind, detectMuxMapHost, indexProcesses, isMuxMapAgentHookCommand, shouldPreserveAgentState, type AgentTranscriptFs, type ProcessInfo } from './agents.ts'
 
 const processes: ProcessInfo[] = [
   { pid: 10, ppid: 1, command: 'bash' },
@@ -37,31 +37,32 @@ function transcriptFs(mtimeMsByPath: Record<string, number>, unreadable = false)
 }
 
 test('agent kind is detected from tmux pane descendants without false node matches', () => {
-  assert.equal(detectAgentKind(10, processes), 'codex')
-  assert.equal(detectAgentKind(20, processes), 'claude')
-  assert.equal(detectAgentKind(30, processes), 'pi')
-  assert.equal(detectAgentKind(40, processes), 'ssh')
-  assert.equal(detectAgentKind(50, processes), undefined)
+  const tree = indexProcesses(processes)
+  assert.equal(detectAgentKind(tree(10)), 'codex')
+  assert.equal(detectAgentKind(tree(20)), 'claude')
+  assert.equal(detectAgentKind(tree(30)), 'pi')
+  assert.equal(detectAgentKind(tree(40)), 'ssh')
+  assert.equal(detectAgentKind(tree(50)), undefined)
 })
 
 test('MuxMap host detection follows the pane process tree', () => {
-  assert.equal(detectMuxMapHost(60, [
+  assert.equal(detectMuxMapHost(indexProcesses([
     { pid: 60, ppid: 1, command: 'zsh' },
     { pid: 61, ppid: 60, command: 'node scripts/dev.mjs' },
     { pid: 62, ppid: 61, command: 'node --experimental-strip-types server/index.ts' },
-  ]), true)
-  assert.equal(detectMuxMapHost(70, [
+  ])(60)), true)
+  assert.equal(detectMuxMapHost(indexProcesses([
     { pid: 70, ppid: 1, command: 'zsh' },
     { pid: 71, ppid: 70, command: 'node /usr/local/bin/codex' },
     { pid: 72, ppid: 1, command: 'node --experimental-strip-types server/index.ts' },
-  ]), false)
+  ])(70)), false)
 })
 
 test('Kimi Code detects native, npm and Python entry points and tracks questions and approvals', () => {
   for (const command of ['kimi-code', '/bin/kimi --session abc', 'node /lib/@moonshot-ai/kimi-code/dist/main.mjs', 'python3.12 /bin/kimi', 'python -m kimi_cli']) {
-    assert.equal(detectAgentKind(1, [{ pid: 2, ppid: 1, command }]), 'kimi')
+    assert.equal(detectAgentKind([{ pid: 2, ppid: 1, command }]), 'kimi')
   }
-  assert.equal(detectAgentKind(1, [{ pid: 2, ppid: 1, command: 'rg kimi' }]), undefined)
+  assert.equal(detectAgentKind([{ pid: 2, ppid: 1, command: 'rg kimi' }]), undefined)
   const activity = (hook_event_name: string, fields = {}) => agentActivityFromEvent('kimi', { hook_event_name, ...fields })!
   assert.equal(activity('PreToolUse', { tool_name: 'AskUserQuestion' }).state, 'needs_input')
   assert.equal(activity('PermissionRequest').state, 'needs_input')

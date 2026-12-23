@@ -29,16 +29,16 @@ test('activity staleness only dims the oldest half after at least 36 inactive ho
     ago(72 * 60 * 60_000),
   ]
   assert.deepEqual(
-    timestamps.map((timestamp) => activityStaleness(timestamp, timestamps, now)),
+    timestamps.map(activityStaleness(timestamps, now)),
     ['fresh', 'fresh', 'aging', 'stale'],
   )
 })
 
 test('activity staleness ignores missing, invalid, and future timestamps', () => {
   const timestamps = [ago(72 * 60 * 60_000), ago(2 * 60 * 60_000)]
-  assert.equal(activityStaleness(undefined, timestamps, now), 'fresh')
-  assert.equal(activityStaleness('invalid', timestamps, now), 'fresh')
-  assert.equal(activityStaleness(new Date(now + 60_000).toISOString(), timestamps, now), 'fresh')
+  assert.equal(activityStaleness(timestamps, now)(undefined), 'fresh')
+  assert.equal(activityStaleness(timestamps, now)('invalid'), 'fresh')
+  assert.equal(activityStaleness(timestamps, now)(new Date(now + 60_000).toISOString()), 'fresh')
 })
 
 test('activity staleness never dims everything after a quiet weekend', () => {
@@ -49,7 +49,7 @@ test('activity staleness never dims everything after a quiet weekend', () => {
     ago(65 * 60 * 60_000),
   ]
   assert.deepEqual(
-    timestamps.map((timestamp) => activityStaleness(timestamp, timestamps, now)),
+    timestamps.map(activityStaleness(timestamps, now)),
     ['fresh', 'fresh', 'aging', 'stale'],
   )
 })
@@ -62,9 +62,9 @@ test('activity staleness threshold and oldest cohort are configurable', () => {
     ago(72 * 60 * 60_000),
   ]
 
-  assert.equal(activityStaleness(timestamps[2], timestamps, now), 'aging')
-  assert.equal(activityStaleness(timestamps[2], timestamps, now, { inactiveAfterHours: 48 }), 'fresh')
-  assert.equal(activityStaleness(timestamps[2], timestamps, now, { inactiveAfterHours: 12, oldestPercent: 25 }), 'fresh')
-  assert.equal(activityStaleness(timestamps[3], timestamps, now, { inactiveAfterHours: 12, oldestPercent: 25 }), 'stale')
-  assert.equal(activityStaleness(timestamps[3], timestamps, now, { enabled: false }), 'fresh')
+  assert.equal(activityStaleness(timestamps, now)(timestamps[2]), 'aging')
+  assert.equal(activityStaleness(timestamps, now, { inactiveAfterHours: 48 })(timestamps[2]), 'fresh')
+  assert.equal(activityStaleness(timestamps, now, { inactiveAfterHours: 12, oldestPercent: 25 })(timestamps[2]), 'fresh')
+  assert.equal(activityStaleness(timestamps, now, { inactiveAfterHours: 12, oldestPercent: 25 })(timestamps[3]), 'stale')
+  assert.equal(activityStaleness(timestamps, now, { enabled: false })(timestamps[3]), 'fresh')
 })

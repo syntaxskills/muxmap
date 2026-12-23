@@ -184,6 +184,7 @@ export type WorkspaceGraph = {
   channels?: AgentChannel[]
   orphans?: Array<{ backend: TerminalBackend; runtimeName: string; agent?: AgentActivity }>
   selfHosting?: Array<{ backend: TerminalBackend; runtimeName: string; role: 'self_hosting'; agent?: AgentActivity }>
+  restartProgress?: { completed: number; total: number }
   runtime?: { platform: string; terminalBackends: TerminalBackend[] }
 }
 

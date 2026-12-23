@@ -118,7 +118,7 @@ test('runtime mutations invalidate in-flight discovery before it can publish an 
   assert.equal(cache.peekFresh(), 2)
 })
 
-test('attaching reuses a deterministic tmux session and stopping is explicit', () => {
+test('attaching reuses a deterministic tmux session and stopping is explicit', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-session-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -143,7 +143,7 @@ test('attaching reuses a deterministic tmux session and stopping is explicit', (
     assert.equal(adapter.stopped.length, 0)
     assert.equal(store.getSession(first.id)?.status, 'detached')
 
-    manager.stop(first.id)
+    await manager.stop(first.id)
     assert.deepEqual(adapter.stopped, ['muxmap-default-DEV-1420'])
     assert.equal(store.getSession(first.id)?.status, 'stopped')
   } finally {
@@ -240,6 +240,30 @@ test('runtime discovery snapshot is shared within the TTL and invalidated by ter
     store.close()
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test('a restart batch shares discovery across different terminals and rechecks hosts as the queue ages', async () => {
+  const store = createStore(':memory:')
+  let now = 1000
+  let scans = 0
+  const adapter = fakeTmux()
+  const manager = createSessionManager(store, adapter, [], () => {
+    scans++
+    return [{ pid: 10, ppid: 1, command: 'node server/index.ts' }]
+  }, 'tmux', 'linux', { clock: () => now })
+  try {
+    const [first, second, host] = ['One', 'Two', 'Host'].map((title) =>
+      manager.attach(store.createNode('default', { parentId: 'workspace', title, type: 'terminal' }).id))
+    const discover = manager.batchDiscovery()
+    await manager.restart(first.id, await discover())
+    await manager.restart(second.id, await discover())
+    assert.equal(scans, 1)
+    adapter.panes = () => [{ runtimeName: host.runtimeName, paneId: '%10', pid: 10 }]
+    now += 3000
+    await assert.rejects(manager.restart(host.id, await discover()), /hosting MuxMap/)
+    assert.equal(scans, 2)
+    assert.deepEqual(adapter.stopped, [first.runtimeName, second.runtimeName])
+  } finally { store.close() }
 })
 
 test('async runtime discovery returns stale snapshots during in-flight refresh and force-refreshes after invalidation', async () => {
@@ -394,7 +418,7 @@ test('duplicate node labels allocate distinct tmux session names instead of shar
   }
 })
 
-test('stopped node sessions can start a fresh terminal instead of reusing the old runtime', () => {
+test('stopped node sessions can start a fresh terminal instead of reusing the old runtime', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-start-new-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -408,7 +432,7 @@ test('stopped node sessions can start a fresh terminal instead of reusing the ol
       repoPath: directory,
     })
     const oldSession = manager.attach(node.id)
-    manager.stop(oldSession.id)
+    await manager.stop(oldSession.id)
     store.upsertAgentActivity(oldSession.runtimeName, { kind: 'codex', state: 'working', since: '2026-08-07T10:00:00.000Z', externalSessionId: 'codex-session' })
 
     const fresh = manager.startNew(node.id)
@@ -426,7 +450,7 @@ test('stopped node sessions can start a fresh terminal instead of reusing the ol
   }
 })
 
-test('stopped Claude and Pi sessions can resume with their agent session metadata', () => {
+test('stopped Claude and Pi sessions can resume with their agent session metadata', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-agent-recover-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -435,12 +459,12 @@ test('stopped Claude and Pi sessions can resume with their agent session metadat
   try {
     const claudeNode = store.createNode('default', { parentId: 'workspace', title: 'Claude recover', type: 'terminal', repoPath: directory })
     const claudeSession = manager.attach(claudeNode.id)
-    manager.stop(claudeSession.id)
+    await manager.stop(claudeSession.id)
     store.upsertAgentActivity(claudeSession.runtimeName, { kind: 'claude', state: 'completed', since: '2026-08-07T10:00:00.000Z', externalSessionId: 'claude-session' })
 
     const piNode = store.createNode('default', { parentId: 'workspace', title: 'Pi recover', type: 'terminal', repoPath: directory })
     const piSession = manager.attach(piNode.id)
-    manager.stop(piSession.id)
+    await manager.stop(piSession.id)
     store.upsertAgentActivity(piSession.runtimeName, { kind: 'pi', state: 'completed', since: '2026-08-07T10:01:00.000Z', externalSessionPath: '/home/me/.pi/agent/sessions/pi.jsonl' })
 
     assert.deepEqual(agentResumeCommand(store.getAgentActivity(claudeSession.runtimeName)!), ['claude', '--resume', 'claude-session'])
@@ -627,7 +651,7 @@ test('startup reconciliation marks missing tmux sessions stopped', () => {
   }
 })
 
-test('suspended sessions release their runtime and can resume the same name', () => {
+test('suspended sessions release their runtime and can resume the same name', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-suspend-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -643,7 +667,7 @@ test('suspended sessions release their runtime and can resume the same name', ()
     const session = manager.attach(node.id)
     assert.equal(adapter.live.has(session.runtimeName), true)
 
-    manager.suspend(session.id)
+    await manager.suspend(session.id)
     assert.equal(store.getSession(session.id)?.status, 'suspended')
     assert.equal(adapter.live.has(session.runtimeName), false)
     assert.deepEqual(adapter.stopped, [session.runtimeName])
@@ -661,7 +685,7 @@ test('suspended sessions release their runtime and can resume the same name', ()
   }
 })
 
-test('auto suspend releases the oldest quiet sessions above the active limit', () => {
+test('auto suspend releases the oldest quiet sessions above the active limit', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-auto-suspend-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -676,7 +700,7 @@ test('auto suspend releases the oldest quiet sessions above the active limit', (
     })
     store.upsertAgentActivity(sessions[0].runtimeName, { kind: 'codex', state: 'working', since: '2026-08-07T10:00:00.000Z' })
 
-    const suspended = manager.autoSuspend(2, sessions[3].id)
+    const suspended = await manager.autoSuspend(2, sessions[3].id)
 
     assert.deepEqual(suspended.map((session) => session.runtimeName), [sessions[1].runtimeName, sessions[2].runtimeName])
     assert.equal(store.getSession(sessions[0].id)?.status, 'running')
@@ -717,7 +741,7 @@ test('all live muxmap-prefixed tmux sessions are inventoried and orphans can be 
   }
 })
 
-test('MuxMap self-hosting sessions are protected instead of listed as orphans', () => {
+test('MuxMap self-hosting sessions are protected instead of listed as orphans', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-self-host-')))
   const store = createStore(':memory:')
   const adapter = fakeTmux()
@@ -740,7 +764,7 @@ test('MuxMap self-hosting sessions are protected instead of listed as orphans', 
     assert.deepEqual(manager.listSelfHosting(), [{ backend: 'tmux', runtimeName: 'muxmap-web', role: 'self_hosting' }])
     const node = store.createNode('default', { parentId: 'workspace', title: 'Host', type: 'terminal', repoPath: directory })
     assert.throws(() => manager.adopt(node.id, 'tmux', 'muxmap-web'), /hosting MuxMap/)
-    assert.throws(() => manager.stopRuntime('tmux', 'muxmap-web'), /hosting MuxMap/)
+    await assert.rejects(manager.stopRuntime('tmux', 'muxmap-web'), /hosting MuxMap/)
     assert.equal(adapter.live.has('muxmap-web'), true)
   } finally {
     store.close()
@@ -962,7 +986,7 @@ test('Claude idle prompts downgrade stuck states but preserve needs input', () =
   }
 })
 
-test('Windows defaults to persistent Zellij sessions and accepts hook events by session name', () => {
+test('Windows defaults to persistent Zellij sessions and accepts hook events by session name', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-zellij-')))
   const store = createStore(':memory:')
   const zellij: MultiplexerAdapter & { created: string[]; stopped: string[]; live: Set<string> } = {
@@ -987,7 +1011,7 @@ test('Windows defaults to persistent Zellij sessions and accepts hook events by 
     manager.recordAgentEvent({ backend: 'zellij', runtimeName: session.runtimeName, paneId: '1' }, 'codex', { hook_event_name: 'UserPromptSubmit' })
     assert.equal(manager.decorate([session])[0].agent?.state, 'working')
 
-    manager.stop(session.id)
+    await manager.stop(session.id)
     assert.deepEqual(zellij.stopped, [session.runtimeName])
   } finally {
     store.close()
@@ -1018,7 +1042,7 @@ test('tmux executable can be configured or resolved from PATH for PTY compatibil
   }
 })
 
-test('restart stops and resumes the same session without renewing idle activity', () => {
+test('restart stops and resumes the same session without renewing idle activity', async () => {
   const store = createStore(':memory:')
   const adapter = fakeTmux()
   const manager = createSessionManager(store, adapter, [], () => [])
@@ -1029,7 +1053,7 @@ test('restart stops and resumes the same session without renewing idle activity'
       const original = manager.attach(node.id)
       const session = store.upsertSession({ ...original, lastAttachedAt: old, lastActivityAt: old })
       if (activity) store.upsertAgentActivity(session.runtimeName, activity)
-      const restarted = manager.restart(session.id)
+      const restarted = await manager.restart(session.id)
       assert.equal(restarted.id, session.id)
       assert.equal(restarted.runtimeName, session.runtimeName)
       assert.equal(restarted.status, 'running')
@@ -1050,9 +1074,9 @@ test('restart stops and resumes the same session without renewing idle activity'
     const unsafeNode = store.createNode('default', { parentId: 'workspace', title: 'Missing resume id', type: 'terminal' })
     const unsafe = manager.attach(unsafeNode.id)
     store.upsertAgentActivity(unsafe.runtimeName, { kind: 'codex', state: 'read' })
-    assert.throws(() => manager.restart(unsafe.id), /resume/i)
+    await assert.rejects(manager.restart(unsafe.id), /resume/i)
     assert.equal(adapter.live.has(unsafe.runtimeName), true, 'validate resume metadata before stopping')
     const oldest = store.listSessions().find((item) => item.nodeId !== unsafe.nodeId && !store.getAgentActivity(item.runtimeName))!
-    assert.deepEqual(manager.autoSuspend(store.listSessions().length - 1).map((item) => item.id), [oldest.id], 'restarting must not move the oldest quiet session to the end of the eviction order')
+    assert.deepEqual((await manager.autoSuspend(store.listSessions().length - 1)).map((item) => item.id), [oldest.id], 'restarting must not move the oldest quiet session to the end of the eviction order')
   } finally { store.close() }
 })

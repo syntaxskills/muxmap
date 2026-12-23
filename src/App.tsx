@@ -13,7 +13,7 @@ import {
 } from 'react'
 import './App.css'
 import { api, apiText } from './api.ts'
-import { activeNodes, archivedDirectChildren, archivedNodeEntries, branchHasLiveSession, canBulkRecoverAgentSession, canRecoverAgentSession, effectiveArchivedNodeIds, expandedNodeHeight, expandedNodeWidth, nodeCanOpenTerminal, nodeHasLiveSession, openableSessionIdForNode, recoverableAgentLabel, reorderSiblings, type ReorderPosition, visibleAgentForSession, visibleNodes } from './graph.ts'
+import { archivedDirectChildren, branchHasLiveSession, canBulkRecoverAgentSession, canRecoverAgentSession, effectiveArchivedNodeIds, expandedNodeHeight, expandedNodeWidth, nodeCanOpenTerminal, nodeHasLiveSession, openableSessionIdForNode, recoverableAgentLabel, reorderSiblings, type ReorderPosition, visibleAgentForSession, visibleNodes } from './graph.ts'
 import { centerPan, dragPan, gridBackground, layoutTree, pinchView, wheelPan, zoomAtPoint, type Point } from './layout.ts'
 import type { AgentActivity, NodeNoteEntry, NodeStepDefinition, NodeType, TerminalBackend, TerminalSession, WorkNode, WorkspaceGraph } from './model.ts'
 import { NodeColorPicker } from './NodeColorPicker.tsx'
@@ -244,7 +244,7 @@ function App() {
   const inPageNotificationsEnabled = notificationDeliveryTargets(settings['notifications.delivery']).inPage
 
   const loadWorkspace = useCallback(async () => {
-    const revision = workspaceRevisionRef.current
+    const revision = ++workspaceRevisionRef.current
     setError('')
     if (demoMode) {
       setGraph(demoWorkspaceGraph)
@@ -315,8 +315,10 @@ function App() {
   }, [hoveredId, settings])
   useEffect(() => {
     if (demoMode) return
+    let polling = false
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return
+      if (polling || document.visibilityState === 'hidden') return
+      polling = true
       const revision = workspaceRevisionRef.current
       void apiText('/api/workspaces/default').then((text) => {
         if (revision !== workspaceRevisionRef.current) return
@@ -324,7 +326,7 @@ function App() {
         if (!result.changed) return
         workspacePayloadRef.current = text
         setGraph(result.graph)
-      }).catch(() => {})
+      }).catch(() => {}).finally(() => { polling = false })
     }, WORKSPACE_POLL_MS)
     return () => window.clearInterval(timer)
   }, [demoMode])
@@ -390,7 +392,7 @@ function App() {
     if (!inPageNotificationsEnabled) setAgentAlerts([])
   }, [inPageNotificationsEnabled])
   useEffect(() => {
-    if (demoMode || !graph || restartingSession || !settings['terminal.autoSuspend'] || autoSuspendRef.current) return
+    if (demoMode || !graph || restartingSession || graph.restartProgress || !settings['terminal.autoSuspend'] || autoSuspendRef.current) return
     const maxActive = settings['terminal.maxActiveSessions']
     const liveCount = graph.sessions.filter(nodeHasLiveSession).length
     if (liveCount <= maxActive) return
@@ -476,16 +478,19 @@ function App() {
     return () => canvas.removeEventListener('wheel', pinchZoom)
   }, [graph, pan, scale, settings])
 
-  const activeGraphNodes = useMemo(() => activeNodes(graph?.nodes ?? []), [graph?.nodes])
   const archivedIds = useMemo(() => effectiveArchivedNodeIds(graph?.nodes ?? []), [graph?.nodes])
-  const archivedCount = useMemo(() => archivedNodeEntries(graph?.nodes ?? [], '').length, [graph?.nodes])
-  const archivedChildCounts = useMemo(() => {
-    const counts = new Map<string, number>()
+  const activeGraphNodes = useMemo(() => (graph?.nodes ?? []).filter((node) => !archivedIds.has(node.id)), [archivedIds, graph?.nodes])
+  const nodesById = useMemo(() => new Map(graph?.nodes.map((node) => [node.id, node])), [graph?.nodes])
+  const archivedCount = archivedIds.size
+  const { childCounts, archivedChildCounts } = useMemo(() => {
+    const childCounts = new Map<string, number>()
+    const archivedChildCounts = new Map<string, number>()
     for (const node of graph?.nodes ?? []) {
-      if (!node.parentId || !archivedIds.has(node.id)) continue
+      if (!node.parentId) continue
+      const counts = archivedIds.has(node.id) ? archivedChildCounts : childCounts
       counts.set(node.parentId, (counts.get(node.parentId) ?? 0) + 1)
     }
-    return counts
+    return { childCounts, archivedChildCounts }
   }, [archivedIds, graph?.nodes])
   const nodes = useMemo(
     () => visibleNodes(activeGraphNodes, collapsed, query),
@@ -522,18 +527,44 @@ function App() {
   const orphans = graph?.orphans ?? []
   const selfHosting = graph?.selfHosting ?? []
   const bulkRecoverableAgentCount = useMemo(() => graph?.sessions.filter(canBulkRecoverAgentSession).length ?? 0, [graph?.sessions])
-  const restartableSessions = graph?.sessions.filter((item) => nodeHasLiveSession(item) && !archivedIds.has(item.nodeId)
-    && !selfHosting.some((host) => host.backend === item.backend && host.runtimeName === item.runtimeName)) ?? []
+  const restartableSessions = new Set(graph?.sessions.filter((item) => nodeHasLiveSession(item) && !archivedIds.has(item.nodeId)
+    && !selfHosting.some((host) => host.backend === item.backend && host.runtimeName === item.runtimeName)).map((item) => item.id))
   const channels = useMemo(() => graph?.channels ?? [], [graph?.channels])
   const channelNodeIds = useMemo(() => new Set(channels.flatMap((channel) => [channel.sourceNodeId, channel.targetNodeId])), [channels])
   const selectedChannels = useMemo(() => channels.filter((channel) => selectedId && (channel.sourceNodeId === selectedId || channel.targetNodeId === selectedId)), [channels, selectedId])
   const agentCount = [...(graph?.sessions ?? []).filter((item) => visibleAgentForSession(item)), ...orphans.filter((item) => item.agent), ...selfHosting.filter((item) => item.agent)].length
-  const workingAgentNodeKey = nodes
+  const activityFadeFor = activityStaleness(visibleSessionActivityTimestamps, Date.now(), {
+    enabled: settings['mindmap.dimInactiveNodes'],
+    inactiveAfterHours: settings['mindmap.inactiveAfterHours'],
+    oldestPercent: settings['mindmap.inactiveOldestPercent'],
+  })
+  const nodeWidth = useCallback((id: string) => nodeWidths.get(id) ?? NODE_WIDTH, [nodeWidths])
+  const [canvasSize, setCanvasSize] = useState({ width: window.innerWidth, height: window.innerHeight })
+  const largeMap = nodes.length > 100
+  useLayoutEffect(() => {
+    if (!largeMap || !canvasRef.current) return
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      setCanvasSize({ width, height })
+    })
+    observer.observe(canvasRef.current)
+    return () => observer.disconnect()
+  }, [largeMap])
+  // Retain the full layout for edges, search and keyboard navigation.
+  const renderedNodes = largeMap ? nodes.filter(({ id }) => {
+    if (id === selectedId || id === draggedId || id === hoveredId) return true
+    const point = positions.get(id)
+    if (!point) return false
+    const x = pan.x + (point.x + 48) * scale
+    const y = pan.y + (point.y + 48) * scale
+    const margin = 180
+    return x <= canvasSize.width + margin && x + nodeWidth(id) * scale >= -margin
+      && y <= canvasSize.height + margin && y + (nodeHeights.get(id) ?? NODE_HEIGHT) * scale >= -margin
+  }) : nodes
+  const workingAgentNodeKey = renderedNodes
     .map((node) => visibleAgentForSession(sessionsByNode.get(node.id))?.state === 'working' ? node.id : '')
     .filter(Boolean)
     .join('|')
-  const activityNow = Date.now()
-  const nodeWidth = useCallback((id: string) => nodeWidths.get(id) ?? NODE_WIDTH, [nodeWidths])
   const dropPreview = useMemo(() => {
     if (dropTarget?.position !== 'inside') return null
     const parent = nodes.find((node) => node.id === dropTarget.id)
@@ -1187,32 +1218,23 @@ function App() {
     }
   }
 
-  async function stopSession(sessionId = session?.id) {
+  async function stopSession(sessionId = session?.id, action: 'stop' | 'suspend' = 'stop') {
     if (!sessionId) return
     setBusy(true)
     setError('')
     try {
-      await api(`/api/sessions/${sessionId}/stop`, { method: 'POST', body: '{}' })
-      setSurface(closeTerminal)
-      await loadWorkspace()
-    } catch (stopError) {
-      setError(stopError instanceof Error ? stopError.message : 'Unable to stop session')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function suspendSession(sessionId = session?.id) {
-    if (!sessionId) return
-    setBusy(true)
-    setError('')
-    try {
-      await api(`/api/sessions/${sessionId}/suspend`, { method: 'POST', body: '{}' })
-      if (terminalSessionId === sessionId) setSurface(closeTerminal)
+      const { session: updated } = await api<{ session: TerminalSession }>(`/api/sessions/${sessionId}/${action}`, { method: 'POST', body: '{}' })
+      workspaceRevisionRef.current++
+      workspacePayloadRef.current = null
+      setSurface((current) => current.terminalSessionId === sessionId ? closeTerminal(current) : current)
       setContextMenu(null)
-      await loadWorkspace()
-    } catch (suspendError) {
-      setError(suspendError instanceof Error ? suspendError.message : 'Unable to suspend session')
+      setConfirmStopSession(null)
+      setGraph((current) => current ? {
+        ...current,
+        sessions: current.sessions.map((item) => item.id === sessionId ? { ...item, ...updated, runtimeExists: false } : item),
+      } : current)
+    } catch (error) {
+      setError(error instanceof Error ? error.message : `Unable to ${action} session`)
     } finally {
       setBusy(false)
     }
@@ -1257,8 +1279,7 @@ function App() {
   }
 
   async function restartSessions(sessionId?: string) {
-    if (!graph || busy) return
-    setBusy(true)
+    if (!graph || busy || restartingSession || graph.restartProgress) return
     setRestartingSession(sessionId ?? 'all')
     workspaceRevisionRef.current += 1
     setError('')
@@ -1283,7 +1304,6 @@ function App() {
       setError(restartError instanceof Error ? restartError.message : 'Unable to restart sessions')
     } finally {
       setRestartingSession(null)
-      setBusy(false)
     }
   }
 
@@ -1563,6 +1583,12 @@ function App() {
         </div>
       )}
 
+      {restartingSession && !terminalRequest && <div className="bulk-recovery-toast terminal-request-status" role="status">
+        <div><strong>{restartingSession === 'all' ? 'Restarting terminals' : 'Restarting terminal'}</strong>
+          {graph.restartProgress && <span>{graph.restartProgress.completed} of {graph.restartProgress.total} processed</span>}
+          <progress aria-label="Restart progress" value={graph.restartProgress?.completed} max={graph.restartProgress?.total || 1} />
+        </div>
+      </div>}
       {terminalRequest && <div className="bulk-recovery-toast terminal-request-status" role="status"><div><strong>{terminalRequest.label}</strong><span>{terminalRequest.title}</span><progress aria-label={terminalRequest.label} /></div></div>}
 
       {bulkRecoveryToast && (
@@ -1638,7 +1664,7 @@ function App() {
                   </div>
                 )}
 
-                {nodes.map((node) => {
+                {renderedNodes.map((node) => {
                   const point = positions.get(node.id)
                   if (!point) return null
                   const nodeSession = sessionsByNode.get(node.id)
@@ -1647,12 +1673,8 @@ function App() {
                   const agentState = visibleAgent?.state
                   const activityTimestamp = nodeSession ? sessionActivityTimestamp(nodeSession) : undefined
                   const activityAge = formatActivityAge(activityTimestamp)
-                  const activityFade = nodeSession && !visibleAgent ? activityStaleness(activityTimestamp, visibleSessionActivityTimestamps, activityNow, {
-                    enabled: settings['mindmap.dimInactiveNodes'],
-                    inactiveAfterHours: settings['mindmap.inactiveAfterHours'],
-                    oldestPercent: settings['mindmap.inactiveOldestPercent'],
-                  }) : 'fresh'
-                  const childCount = activeGraphNodes.filter((child) => child.parentId === node.id).length
+                  const activityFade = nodeSession && !visibleAgent ? activityFadeFor(activityTimestamp) : 'fresh'
+                  const childCount = childCounts.get(node.id) ?? 0
                   const archivedChildCount = archivedChildCounts.get(node.id) ?? 0
                   const expanded = nodeUsesExpandedLayout(node.id, selectedId, hoveredId)
                   const hasNodeNotes = (node.notes?.length ?? 0) > 0
@@ -1747,7 +1769,7 @@ function App() {
           {contextMenu && (() => {
             const node = graph.nodes.find((candidate) => candidate.id === contextMenu.nodeId)
             if (!node) return null
-            const childCount = activeGraphNodes.filter((child) => child.parentId === node.id).length
+            const childCount = childCounts.get(node.id) ?? 0
             const branchHasSession = branchHasLiveSession(activeGraphNodes, graph.sessions, node.id)
             const nodeSession = graph.sessions.find((item) => item.nodeId === node.id)
             const agentSession = graph.sessions.find((item) => item.nodeId === node.id && item.agent && item.agent.kind !== 'ssh')
@@ -1766,7 +1788,7 @@ function App() {
                 {nodeSession && !pendingChannelNodeId && <button type="button" role="menuitem" onClick={() => { setPendingChannelNodeId(node.id); setContextMenu(null) }}><Link2Icon />Start chat channel</button>}
                 {nodeSession && pendingChannelNodeId === node.id && <button type="button" role="menuitem" onClick={() => { setPendingChannelNodeId(null); setContextMenu(null) }}><Cross2Icon />Cancel chat channel</button>}
                 {nodeSession && pendingChannelNodeId && pendingChannelNodeId !== node.id && <button type="button" role="menuitem" onClick={() => void createAgentChannel(pendingChannelNodeId, node.id)}><Link2Icon />Connect chat channel</button>}
-                {nodeSession && nodeHasLiveSession(nodeSession) && <button type="button" role="menuitem" onClick={() => void suspendSession(nodeSession.id)}><PauseIcon />Suspend terminal</button>}
+                {nodeSession && nodeHasLiveSession(nodeSession) && <button type="button" role="menuitem" onClick={() => void stopSession(nodeSession.id, 'suspend')}><PauseIcon />Suspend terminal</button>}
                 {node.parentId && (node.type !== 'todo' || node.doneAt) && <button type="button" role="menuitem" onClick={() => void markNodeTodo(node)}><BoxIcon />Mark todo</button>}
                 {node.parentId && node.type === 'todo' && !node.doneAt && <button type="button" role="menuitem" onClick={() => void markNodeDone(node)}><CheckboxIcon />Mark done</button>}
                 {agentSession && <AgentStatusSubmenu nodeTitle={node.title} sessionId={agentSession.id} onSetStatus={setAgentStatus} />}
@@ -1907,14 +1929,14 @@ function App() {
               <button className="side-panel-close" type="button" onClick={() => setSurface((current) => ({ ...current, rightPanel: null }))} aria-label="Close session manager" title="Close panel"><Cross2Icon /></button>
             </header>
 
-            {restartableSessions.length > 0 && (
+            {restartableSessions.size > 0 && (
               <section className="bulk-recovery-card" aria-label="Restart active sessions" aria-busy={restartingSession !== null}>
                 <div>
                   <strong>Restart active sessions</strong>
                   <span>Stop and resume active linked sessions. Running commands are interrupted; idle times are preserved.</span>
                 </div>
                 <div className="session-row-actions">
-                  <button type="button" onClick={() => void restartSessions()} disabled={busy || demoMode}>{restartingSession === 'all' ? 'Restarting active sessions…' : `Restart all active (${restartableSessions.length})`}</button>
+                  <button type="button" onClick={() => void restartSessions()} disabled={busy || demoMode || !!restartingSession || !!graph.restartProgress}>{graph.restartProgress ? `Restarting… ${graph.restartProgress.completed}/${graph.restartProgress.total}` : restartingSession === 'all' ? 'Restarting active sessions…' : `Restart all active (${restartableSessions.size})`}</button>
                 </div>
               </section>
             )}
@@ -1941,7 +1963,7 @@ function App() {
             <section>
               <h3>Linked <span>{graph.sessions.length}</span></h3>
               {graph.sessions.length === 0 ? <p>No linked sessions.</p> : graph.sessions.map((item) => {
-                const node = graph.nodes.find((candidate) => candidate.id === item.nodeId)
+                const node = nodesById.get(item.nodeId)
                 const isArchived = archivedIds.has(item.nodeId)
                 const visibleAgent = visibleAgentForSession(item)
                 const statusAgent = item.status === 'suspended' ? item.agent : visibleAgent
@@ -1955,8 +1977,8 @@ function App() {
                     <div><strong>{node?.title ?? item.name}</strong><code>{item.runtimeName}</code><small className={statusAgent ? `is-${item.status === 'suspended' ? 'suspended-agent' : statusAgent.state}` : undefined}>{statusAgent && <AgentIcon kind={statusAgent.kind} />}{statusText}</small></div>
                     <div className="session-row-actions">
                       {isArchived ? <button type="button" onClick={() => setSurface((current) => openRightPanel(current, 'archive'))}>Archived</button> : nodeHasLiveSession(item) ? <button type="button" onClick={() => { setSelectedId(item.nodeId); openTerminal(item.id) }}>Open</button> : canRecoverAgentSession(item) ? <button type="button" onClick={() => { setSelectedId(item.nodeId); void recoverAgentSession(item.id) }} disabled={busy}>Resume {recoverableAgentLabel(item)}</button> : ['stopped', 'suspended'].includes(item.status) ? <button type="button" onClick={() => void attachTerminal(false, item.nodeId)} disabled={busy}>Resume terminal</button> : null}
-                      {nodeHasLiveSession(item) && <button type="button" onClick={() => void suspendSession(item.id)} disabled={busy}>Suspend</button>}
-                      {restartableSessions.some((candidate) => candidate.id === item.id) && <button type="button" onClick={() => void restartSessions(item.id)} disabled={busy || demoMode} title="Stop and resume this session without resetting its idle time">{restartingSession === item.id ? 'Restarting…' : 'Restart'}</button>}
+                      {nodeHasLiveSession(item) && <button type="button" onClick={() => void stopSession(item.id, 'suspend')} disabled={busy}>Suspend</button>}
+                      {restartableSessions.has(item.id) && <button type="button" onClick={() => void restartSessions(item.id)} disabled={busy || demoMode || !!restartingSession || !!graph.restartProgress} title="Stop and resume this session without resetting its idle time">{restartingSession === item.id ? 'Restarting…' : 'Restart'}</button>}
                       {nodeHasLiveSession(item) && (confirmStopSession === `${item.backend}:${item.runtimeName}` ? (
                         <><button className="danger-button" type="button" onClick={() => void stopSession(item.id)} disabled={busy}>Confirm stop</button><button type="button" onClick={() => setConfirmStopSession(null)}>Cancel</button></>
                       ) : <button type="button" onClick={() => setConfirmStopSession(`${item.backend}:${item.runtimeName}`)}>Stop</button>)}
