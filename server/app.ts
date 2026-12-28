@@ -259,7 +259,7 @@ const markdown = new MarkdownIt({
   highlight: (source, language) => language.trim().toLowerCase() === 'mermaid'
     ? `<pre class="mermaid">${htmlEscape(source)}</pre>`
     : '',
-})
+}).disable('smartquotes')
 markdown.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   const token = tokens[index]
   token.attrSet('target', '_blank')

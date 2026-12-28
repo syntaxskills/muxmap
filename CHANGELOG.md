@@ -46,6 +46,7 @@ All notable changes to MuxMap are documented here.
 
 ### Fixed
 
+- Preserved straight quotes and apostrophes in rendered Markdown previews.
 - Kept the workspace responsive during tmux restarts and stops, with progress for batch restarts and controls for other terminals. Large maps now render nearby nodes and skip redundant database writes on refresh.
 - Fixed Markdown previews showing Mermaid source instead of diagrams when the browser could not load the renderer's modules.
 - Let expanded mindmap nodes grow with wrapped metadata text, and changed todo/done to a red corner todo marker that disappears when marked done.
