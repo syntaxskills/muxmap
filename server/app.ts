@@ -488,7 +488,7 @@ export function createMuxMapServer(options: ServerOptions) {
   const token = options.token ?? process.env.MUXMAP_TOKEN ?? randomUUID()
   const requireBasicAuth = options.requireBasicAuth ?? false
   const nodeStepDefinitions = options.nodeStepDefinitions?.length ? options.nodeStepDefinitions : defaultNodeStepDefinitions
-  const store = createStore(options.databasePath, { nodeStepDefinitions })
+  const store = createStore(options.databasePath, { nodeStepDefinitions, defaultCwd: options.allowedRoots[0] })
   const multiplexers = options.multiplexers ?? (options.tmux
     ? { tmux: Object.assign(options.tmux, { backend: 'tmux' as const }) }
     : { tmux: realTmux, zellij: realZellij })
@@ -611,6 +611,14 @@ export function createMuxMapServer(options: ServerOptions) {
       await sessions.stop(item.id, snapshot)
       killSessionPtys(item.id)
     }
+  }
+
+  function boundSession(nodeId: string, sessionId: string | string[] | undefined) {
+    const session = typeof sessionId === 'string' ? store.getSession(sessionId) : undefined
+    if (!session || session.nodeId !== nodeId || !nodeHasLiveSession(session)) {
+      throw new StoreValidationError('Active session does not match node', 403)
+    }
+    return session
   }
 
   const http = createServer(async (request, response) => {
@@ -876,6 +884,7 @@ export function createMuxMapServer(options: ServerOptions) {
         const nodeStepMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/steps\/([^/]+)$/)
         if (request.method === 'PUT' && nodeStepMatch) {
           const body = await readJson(request)
+          if (request.headers['x-muxmap-session-id']) boundSession(nodeStepMatch[1], request.headers['x-muxmap-session-id'])
           const updatedBy = Array.isArray(request.headers['x-muxmap-updated-by'])
             ? request.headers['x-muxmap-updated-by'][0]
             : request.headers['x-muxmap-updated-by']
@@ -895,6 +904,7 @@ export function createMuxMapServer(options: ServerOptions) {
         }
         if (request.method === 'POST' && nodeNotesMatch) {
           const body = await readJson(request)
+          if (request.headers['x-muxmap-session-id']) boundSession(nodeNotesMatch[1], request.headers['x-muxmap-session-id'])
           const updatedBy = Array.isArray(request.headers['x-muxmap-updated-by'])
             ? request.headers['x-muxmap-updated-by'][0]
             : request.headers['x-muxmap-updated-by']
@@ -922,6 +932,37 @@ export function createMuxMapServer(options: ServerOptions) {
         }
         if (request.method === 'DELETE' && nodeNoteMatch) {
           return sendJson(response, 200, { deleted: store.deleteNodeNote(nodeNoteMatch[1], nodeNoteMatch[2]) })
+        }
+
+        const contextMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/(context|agent-context|tree)$/)
+        if (contextMatch) {
+          const [, id, action] = contextMatch
+          if (request.method === 'GET' && action === 'tree') return sendJson(response, 200, store.getNodeTree(id, url.searchParams))
+          if (request.method === 'GET' && action === 'context') {
+            const context = store.getNodeContext(id)
+            if (url.searchParams.get('details') === '1') {
+              return sendJson(response, 200, { ...context, notes: store.listNodeNotes(id, 20), steps: store.getNodeSteps(id) })
+            }
+            return sendJson(response, 200, context)
+          }
+          if (request.method === 'PATCH' && action !== 'tree') {
+            const patch = await readJson(request)
+            if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Expected a context object')
+            const sessionId = request.headers['x-muxmap-session-id']
+            const session = action === 'agent-context' ? boundSession(id, sessionId) : undefined
+            if (session) {
+              const snapshot = await sessions.freshDiscoverySnapshot()
+              if (!sessions.runtimeExistsInSnapshot(session, snapshot.live)) throw new StoreValidationError('Session is offline', 403)
+            }
+            if (patch.cwd !== undefined || patch.fromCurrent !== undefined) {
+              patch.cwd = await sessions.contextDirectory(session, patch.cwd, patch.fromCurrent)
+              delete patch.fromCurrent
+            }
+            if (session && boundSession(id, sessionId).runtimeName !== session.runtimeName) {
+              throw new StoreValidationError('Session binding changed', 403)
+            }
+            return sendJson(response, 200, store.updateNodeContext(id, patch))
+          }
         }
 
         const attachMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/session$/)

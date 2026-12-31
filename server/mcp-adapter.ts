@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import type { NodeStepDefinition } from '../src/model.ts'
+import { taskStatuses, treeScopes, type NodeStepDefinition } from '../src/model.ts'
 import { defaultNodeStepDefinitions } from '../src/nodeSteps.ts'
 
 type JsonRpcId = string | number | null
@@ -12,6 +12,7 @@ type AdapterEnv = {
   MUXMAP_TOKEN?: string
   MUXMAP_WORKSPACE_ID?: string
   MUXMAP_NODE_ID?: string
+  MUXMAP_SESSION_ID?: string
 }
 
 type ToolDefinition = {
@@ -143,6 +144,51 @@ function toolsForNodeSteps(definitions: readonly NodeStepDefinition[] = defaultN
       additionalProperties: false,
     },
   },
+  {
+    name: 'muxmap_get_context',
+    description: 'Read your current task, parent, ancestor path and effective shared context with source node IDs. Use at task start and before relying on a parent decision.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'muxmap_set_context',
+    description: 'Patch your own node. Shared context merges by top-level key. Set a key to null to remove the local override. Goal, task status and result stay local. Keep the total under 16 KiB.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, minProperties: 1,
+      properties: {
+        project: { type: ['string', 'null'], description: 'Project name or null to inherit.' },
+        goal: { type: ['string', 'null'] },
+        status: { type: 'string', enum: taskStatuses },
+        context: { type: 'object', additionalProperties: true },
+        result: { type: ['object', 'null'], additionalProperties: true },
+      },
+    },
+  },
+  {
+    name: 'muxmap_set_cwd',
+    description: 'Set your node’s default directory for new terminals and inheriting children. Pass an absolute cwd, cwd: null to inherit, or fromCurrent: true to capture the live terminal directory. Running processes keep their directories.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, minProperties: 1, maxProperties: 1,
+      properties: { cwd: { type: ['string', 'null'] }, fromCurrent: { type: 'boolean', const: true } },
+    },
+  },
+  {
+    name: 'muxmap_get_tree',
+    description: 'Browse compact task, terminal and agent states on the active map. Defaults to your subtree. Depth 0 includes the root only. Use nextOffset for subsequent pages.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        scope: { type: 'string', enum: treeScopes },
+        depth: { type: 'integer', minimum: 0 },
+        offset: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: 'muxmap_get_node',
+    description: 'Read an active node by ID, including its task, result, shared context, steps and latest 20 notes or artifacts.',
+    inputSchema: { type: 'object', properties: { nodeId: { type: 'string' } }, required: ['nodeId'], additionalProperties: false },
+  },
   ]
 }
 
@@ -219,6 +265,7 @@ async function muxmapRequest(fetchImpl: FetchLike, env: AdapterEnv, path: string
 }
 
 async function updatedByForNode(fetchImpl: FetchLike, env: AdapterEnv, targetNodeId: string) {
+  if (env.MUXMAP_SESSION_ID) return env.MUXMAP_SESSION_ID
   try {
     const graph = asObject(await muxmapRequest(fetchImpl, env, `/api/workspaces/${encodeURIComponent(workspaceId(env, {}))}`))
     const sessions = Array.isArray(graph.sessions) ? graph.sessions : []
@@ -250,6 +297,30 @@ export async function callMuxMapMcpTool(name: string, input: unknown, options: {
   const env = options.env ?? process.env
   const fetchImpl = options.fetchImpl ?? fetch
   const args = asObject(input)
+  if (name === 'muxmap_get_context' || name === 'muxmap_get_node' || name === 'muxmap_get_tree') {
+    if (name === 'muxmap_get_node' && (typeof args.nodeId !== 'string' || !args.nodeId.trim())) throw new Error('nodeId is required')
+    const id = nodeId(env, name === 'muxmap_get_node' ? args : {})
+    const path = `/api/nodes/${encodeURIComponent(id)}`
+    if (name === 'muxmap_get_tree') {
+      const query = new URLSearchParams()
+      for (const field of ['scope', 'depth', 'offset', 'limit']) {
+        if (args[field] !== undefined) query.set(field, String(args[field]))
+      }
+      return textResult(await muxmapRequest(fetchImpl, env, `${path}/tree?${query}`))
+    }
+    return textResult(await muxmapRequest(fetchImpl, env, path + (name === 'muxmap_get_node' ? '/context?details=1' : '/context')))
+  }
+  if (name === 'muxmap_set_context' || name === 'muxmap_set_cwd') {
+    const id = nodeId(env, {})
+    if (!env.MUXMAP_SESSION_ID) throw new Error('MUXMAP_SESSION_ID is required to edit your node')
+    const fields = name === 'muxmap_set_cwd' ? ['cwd', 'fromCurrent'] : ['project', 'goal', 'status', 'context', 'result']
+    if (Object.keys(args).some((key) => !fields.includes(key))) throw new Error('Only supported fields on your own node may be edited')
+    return textResult(await muxmapRequest(fetchImpl, env, `/api/nodes/${encodeURIComponent(id)}/agent-context`, {
+      method: 'PATCH', headers: { 'x-muxmap-session-id': env.MUXMAP_SESSION_ID }, body: JSON.stringify(args),
+    }))
+  }
+  if (env.MUXMAP_NODE_ID && (name === 'muxmap_add_node_note' || name === 'muxmap_update_node_step')
+    && nodeId(env, args) !== env.MUXMAP_NODE_ID) throw new Error('Only your own node may be edited')
   if (name === 'muxmap_list_channels') {
     const graph = asObject(await muxmapRequest(fetchImpl, env, `/api/workspaces/${encodeURIComponent(workspaceId(env, args))}`))
     const nodeId = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : env.MUXMAP_NODE_ID
@@ -290,7 +361,7 @@ export async function callMuxMapMcpTool(name: string, input: unknown, options: {
     const updatedBy = await updatedByForNode(fetchImpl, env, targetNodeId)
     return textResult(await muxmapRequest(fetchImpl, env, `/api/nodes/${encodeURIComponent(targetNodeId)}/notes`, {
       method: 'POST',
-      headers: { 'x-muxmap-updated-by': updatedBy },
+      headers: { 'x-muxmap-updated-by': updatedBy, ...(env.MUXMAP_SESSION_ID ? { 'x-muxmap-session-id': env.MUXMAP_SESSION_ID } : {}) },
       body: JSON.stringify(body),
     }))
   }
@@ -308,7 +379,7 @@ export async function callMuxMapMcpTool(name: string, input: unknown, options: {
     const updatedBy = await updatedByForNode(fetchImpl, env, targetNodeId)
     return textResult(await muxmapRequest(fetchImpl, env, `/api/nodes/${encodeURIComponent(targetNodeId)}/steps/${encodeURIComponent(args.stepKey.trim())}`, {
       method: 'PUT',
-      headers: { 'x-muxmap-updated-by': updatedBy },
+      headers: { 'x-muxmap-updated-by': updatedBy, ...(env.MUXMAP_SESSION_ID ? { 'x-muxmap-session-id': env.MUXMAP_SESSION_ID } : {}) },
       body: JSON.stringify(body),
     }))
   }

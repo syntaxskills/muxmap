@@ -27,12 +27,12 @@ export type ArchivedNodeEntry = {
   inherited: boolean
 }
 
-export function effectiveArchivedNodeIds(nodes: WorkNode[]) {
+export function effectiveArchivedNodeIds<T extends Pick<WorkNode, 'id' | 'parentId' | 'archivedAt'>>(nodes: T[]) {
   const byId = new Map(nodes.map((node) => [node.id, node]))
   const archived = new Set<string>()
 
   for (const node of nodes) {
-    let current: WorkNode | undefined = node
+    let current: T | undefined = node
     while (current) {
       if (current.archivedAt) {
         archived.add(node.id)

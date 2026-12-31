@@ -6,6 +6,7 @@ All notable changes to MuxMap are documented here.
 
 ### Changed
 
+- Added five MCP tools and a Context editor for shared node values, task goals, status, results and working directories. Children follow parent defaults until overridden. Existing saved paths and projects stay pinned.
 - Added Kimi Code detection, status hooks, notifications, and tmux conversation recovery.
 - Added file drag and drop across the terminal window, with upload feedback and host paths inserted into the message draft.
 - Added mobile terminal arrow keys and a Shift toggle for arrows and Tab, including application cursor mode support.

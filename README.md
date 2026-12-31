@@ -154,6 +154,14 @@ Under **Open in…**, Zed opens on the browser's computer via a `zed://file` lin
 
 Drag one or more files onto the terminal, use **Upload files** beside the terminal input on desktop or mobile, or paste images directly into the input. Each file can be up to 20 MB. Uploads are saved under the MuxMap data directory's `attachments` folder with unique filenames; their absolute paths are inserted into your draft for the agent to read when you press **Send**. Image previews and a **Copy path** button appear above the input. Files remain available after sending or restarting MuxMap. Agents must have access to that directory; an agent running over SSH or in an isolated container may need a separate transfer or mount.
 
+### Node context and working directories
+
+Open **Details → Context** to set the task goal, status, working directory, project, shared values and result. Click **Save context**. Children follow the nearest ancestor with a saved directory, project or matching shared key. Use **Inherit** or remove a local key to follow the parent again. Previously saved paths and projects stay pinned until you reset them.
+
+New terminals start in the effective directory. Changing it leaves running shells untouched. An agent can change directories in its own terminal and then call `muxmap_set_cwd({"fromCurrent":true})` to save the live tmux directory for future terminals. It can also supply an absolute path.
+
+With the MCP adapter below, try asking the agent to “Read my parent’s goal and shared context, check sibling tasks, then publish the result on my node.” See [node context tools](docs/ARCHITECTURE.md#node-context-tools) for the input formats and permissions.
+
 ### Agent channels and MCP
 
 Manually connect two terminal-backed nodes to create a bounded agent-message channel. The map shows the relationship; the bundled MCP adapter lets agents read and send messages, check quotas, and add or read node notes.
@@ -164,7 +172,7 @@ Configure an MCP client to run the Node entry directly, using an absolute path t
 node --experimental-strip-types /absolute/path/to/muxmap/server/mcp-adapter.ts
 ```
 
-Set `MUXMAP_URL` (default `http://127.0.0.1:4782`), `MUXMAP_TOKEN` when Basic Auth is enabled, `MUXMAP_NODE_ID` to default to the current node, and optionally `MUXMAP_WORKSPACE_ID` (default `default`). New tmux sessions created by MuxMap carry `MUXMAP_NODE_ID`, `MUXMAP_SESSION_ID`, and `MUXMAP_URL`; existing sessions aren't changed retroactively.
+Set `MUXMAP_URL` (default `http://127.0.0.1:4782`), `MUXMAP_TOKEN` when Basic Auth is enabled, `MUXMAP_NODE_ID` to default to the current node, and optionally `MUXMAP_WORKSPACE_ID` (default `default`). New tmux sessions created by MuxMap carry `MUXMAP_NODE_ID`, `MUXMAP_SESSION_ID`, and `MUXMAP_URL`; existing sessions aren't changed retroactively. Make sure the MCP client passes these variables to the adapter. Reconnect the MCP client after updating MuxMap to refresh its tools.
 
 For a manual smoke test from the checkout, use `npm run --silent mcp`. Bare `npm run mcp` writes an npm banner to stdout and is unsuitable as an MCP client command. See [Architecture](docs/ARCHITECTURE.md#agent-channels) for tools, quotas, and APIs.
 

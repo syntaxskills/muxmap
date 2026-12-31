@@ -16,6 +16,7 @@ import { api, apiText } from './api.ts'
 import { archivedDirectChildren, branchHasLiveSession, canBulkRecoverAgentSession, canRecoverAgentSession, effectiveArchivedNodeIds, expandedNodeHeight, expandedNodeWidth, nodeCanOpenTerminal, nodeHasLiveSession, openableSessionIdForNode, recoverableAgentLabel, reorderSiblings, type ReorderPosition, visibleAgentForSession, visibleNodes } from './graph.ts'
 import { centerPan, dragPan, gridBackground, layoutTree, pinchView, wheelPan, zoomAtPoint, type Point } from './layout.ts'
 import type { AgentActivity, NodeNoteEntry, NodeStepDefinition, NodeType, TerminalBackend, TerminalSession, WorkNode, WorkspaceGraph } from './model.ts'
+import { NodeContextEditor } from './NodeContextEditor.tsx'
 import { NodeColorPicker } from './NodeColorPicker.tsx'
 import { normalizeTerminalOpacity, normalizeTerminalSplit } from './terminalInteraction.ts'
 import { readViewState, writeViewState } from './viewState.ts'
@@ -760,9 +761,10 @@ function App() {
         method: 'PATCH',
         body: JSON.stringify(changes),
       })
+      if ('repoPath' in changes || 'project' in changes) return await loadWorkspace()
       setGraph((current) => current ? {
         ...current,
-        nodes: current.nodes.map((node) => node.id === updated.id ? { ...node, ...updated, notes: node.notes, steps: node.steps } : node),
+        nodes: current.nodes.map((node) => node.id === updated.id ? { ...updated, notes: node.notes, steps: node.steps } : node),
       } : current)
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : 'Unable to update node')
@@ -951,10 +953,10 @@ function App() {
     setCollapsed((current) => { const next = new Set(current); next.delete(parentId); return next })
     if (demoMode) return
     try {
-      const updated = await api<WorkNode>(`/api/nodes/${movedId}/reparent`, {
+      await api<WorkNode>(`/api/nodes/${movedId}/reparent`, {
         method: 'POST', body: JSON.stringify({ parentId }),
       })
-      setGraph((current) => current ? { ...current, nodes: current.nodes.map((node) => node.id === movedId ? { ...node, ...updated, notes: node.notes, steps: node.steps } : node) } : current)
+      await loadWorkspace()
     } catch (moveError) {
       await loadWorkspace()
       setError(moveError instanceof Error ? moveError.message : 'Unable to move node')
@@ -1207,7 +1209,7 @@ function App() {
     try {
       const response = await api<{ session: TerminalSession }>(`/api/nodes/${target.id}/session${startFresh ? '/new' : ''}`, {
         method: 'POST',
-        body: JSON.stringify({ cwd: target.repoPath, backend: settings['terminal.backend'] }),
+        body: JSON.stringify({ backend: settings['terminal.backend'] }),
       })
       openAttachedTerminal(response.session)
     } catch (attachError) {
@@ -1460,7 +1462,6 @@ function App() {
   const hasActiveChildren = selected ? activeGraphNodes.some((node) => node.parentId === selected.id) : false
   const hasChildren = selected ? graph.nodes.some((node) => node.parentId === selected.id) : false
   const branchHasSession = selected ? branchHasLiveSession(graph.nodes, graph.sessions, selected.id) : false
-  const contextCount = selected ? [selected.project, selected.jiraKey, selected.repoPath, selected.note].filter(Boolean).length : 0
   const terminalPanel = activeTerminal && activeTerminalNode ? (
     demoMode ? (
       <section
@@ -1820,20 +1821,19 @@ function App() {
             <button type="button" onClick={() => setDeleteNodeId(null)}>Cancel</button>
           </div>}
 
-          <div className="node-editor" key={`${selected.id}-${selected.updatedAt}`}>
-            <label>Title<input defaultValue={selected.title} onBlur={(event) => { if (event.target.value !== selected.title) void saveNode(selected.id, { title: event.target.value }) }} /></label>
+          <div className="node-editor" key={selected.id}>
+            <label>Title<input key={selected.title} defaultValue={selected.title} onBlur={(event) => { if (event.target.value !== selected.title) void saveNode(selected.id, { title: event.target.value }) }} /></label>
             <label>Type<select value={selected.type} onChange={(event) => void saveNode(selected.id, { type: event.target.value as NodeType })}>{Object.entries(typeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
             <div className="node-color-field"><span>Color</span><NodeColorPicker value={selected.color} onChange={(color) => void saveNode(selected.id, { color })} /></div>
-            <details className="node-context">
-              <summary><span>Context</span><small>{contextCount ? `${contextCount} saved` : 'Optional'}</small></summary>
-              <div className="node-context-fields">
+            <NodeContextEditor node={selected} nodes={nodesById} onSaved={loadWorkspace} demoMode={demoMode}>
+              {demoMode && <>
                 <label>Project<input defaultValue={selected.project ?? ''} placeholder="Optional" onBlur={(event) => { if (event.target.value !== (selected.project ?? '')) void saveNode(selected.id, { project: event.target.value }) }} /></label>
-                <label>Ticket key<input defaultValue={selected.jiraKey ?? ''} placeholder="Optional" onBlur={(event) => { if (event.target.value !== (selected.jiraKey ?? '')) void saveNode(selected.id, { jiraKey: event.target.value }) }} /></label>
                 <label>Repository path<input defaultValue={selected.repoPath ?? ''} placeholder="Uses allowed root" onBlur={(event) => { if (event.target.value !== (selected.repoPath ?? '')) void saveNode(selected.id, { repoPath: event.target.value }) }} /></label>
-                <label>Note<textarea defaultValue={selected.note ?? ''} placeholder="Paste images or write optional context" rows={3} onPaste={(event) => void pasteNoteImage(event, selected)} onBlur={(event) => { if (event.target.value !== (selected.note ?? '')) void saveNode(selected.id, { note: event.target.value }) }} /></label>
-                <NoteImagePreview note={selected.note} />
-              </div>
-            </details>
+              </>}
+              <label>Ticket key<input key={selected.jiraKey} defaultValue={selected.jiraKey ?? ''} placeholder="Optional" onBlur={(event) => { if (event.target.value !== (selected.jiraKey ?? '')) void saveNode(selected.id, { jiraKey: event.target.value }) }} /></label>
+              <label>Note<textarea key={selected.note} defaultValue={selected.note ?? ''} placeholder="Paste images or write optional context" rows={3} onPaste={(event) => void pasteNoteImage(event, selected)} onBlur={(event) => { if (event.target.value !== (selected.note ?? '')) void saveNode(selected.id, { note: event.target.value }) }} /></label>
+              <NoteImagePreview note={selected.note} />
+            </NodeContextEditor>
           </div>
 
           <NodeNotesEditor

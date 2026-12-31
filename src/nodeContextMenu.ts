@@ -26,9 +26,9 @@ export function duplicateNodeInput(node: WorkNode) {
     parentId: node.parentId,
     title: `${node.title} copy`,
     type: node.type,
-    project: node.project,
+    project: node.projectSourceId ? undefined : node.project,
     color: node.color,
-    repoPath: node.repoPath,
+    repoPath: node.repoPathSourceId ? undefined : node.repoPath,
     jiraKey: node.jiraKey,
     note: node.note,
   }

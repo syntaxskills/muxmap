@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createMuxMapServer } from './app.ts'
-import { handleMcpMessage } from './mcp-adapter.ts'
+import { callMuxMapMcpTool, handleMcpMessage } from './mcp-adapter.ts'
 import type { TmuxAdapter } from './sessions.ts'
 import type { AgentChannel, TerminalSession } from '../src/model.ts'
 
@@ -102,6 +102,11 @@ test('MCP adapter exposes MuxMap channel tools over JSON-RPC', async () => {
       'muxmap_update_node_step',
       'muxmap_get_node_steps',
       'muxmap_get_node_step_definitions',
+      'muxmap_get_context',
+      'muxmap_set_context',
+      'muxmap_set_cwd',
+      'muxmap_get_tree',
+      'muxmap_get_node',
     ])
     const updateStepTool = ((toolList as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }> } }).result.tools).find((tool) => tool.name === 'muxmap_update_node_step')
     assert.deepEqual(updateStepTool?.inputSchema.properties.stepKey.enum, ['initialized', 'ticket_created', 'in_progress', 'mr_raised', 'finalized'])
@@ -253,6 +258,86 @@ test('MCP tools/list reflects configured lifecycle step keys from MuxMap', async
     const updateStepTool = ((toolList as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }> } }).result.tools).find((tool) => tool.name === 'muxmap_update_node_step')
     assert.deepEqual(updateStepTool?.inputSchema.properties.stepKey.enum, ['briefed', 'patched', 'verified'])
     assert.match(updateStepTool?.description ?? '', /briefed \(Briefed\).*patched \(Patched\).*verified \(Verified\)/)
+  } finally {
+    await server.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('session-bound MCP edits, inherited terminal cwd, safe map summaries and archived branches', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'muxmap-mcp-context-')))
+  const cwd = join(root, 'src')
+  mkdirSync(cwd)
+  const tmux = fakeTmux()
+  tmux.currentWorkingDirectoryAsync = async () => cwd
+  const server = createMuxMapServer({ databasePath: ':memory:', platform: 'linux', allowedRoots: [root], tmux, processReaderAsync: async () => [] })
+  try {
+    const { port } = await server.listen(0)
+    const base = `http://127.0.0.1:${port}`
+    const cookie = (await fetch(base + '/api/auth')).headers.get('set-cookie')!.split(';')[0]
+    const attach = async (id: string) => {
+      const response = await fetch(`${base}/api/nodes/${id}/session`, { method: 'POST', headers: { cookie, origin: base }, body: '{}' })
+      assert.equal(response.status, 201)
+      return (await response.json() as { session: TerminalSession }).session
+    }
+    const { store } = server
+    const parent = store.createNode('default', { title: 'Parent', type: 'feature', parentId: 'workspace' })
+    const child = store.createNode('default', { title: 'Child', type: 'todo', parentId: parent.id })
+    const peer = store.createNode('default', { title: 'Peer', type: 'note', parentId: parent.id })
+    const first = await attach(parent.id)
+    const env = { MUXMAP_URL: base, MUXMAP_NODE_ID: parent.id, MUXMAP_SESSION_ID: first.id }
+    const call = async (name: string, input: Record<string, unknown> = {}) =>
+      JSON.parse((await callMuxMapMcpTool('muxmap_' + name, input, { env })).content[0].text)
+    await call('set_cwd', { fromCurrent: true })
+    assert.equal(store.getSession(first.id)?.cwd, root, 'capture must not move an existing terminal')
+    const second = await attach(child.id)
+    assert.equal(second.cwd, cwd)
+    await call('set_context', { goal: 'Ship', status: 'in_progress', context: { api: '/auth', limit: 8 } })
+    store.createNodeNote(parent.id, { body: 'Artifact' })
+    store.upsertAgentActivity(first.runtimeName, { kind: 'codex', state: 'working', externalSessionId: 'private-id' })
+    env.MUXMAP_NODE_ID = child.id
+    await assert.rejects(call('set_context', { status: 'blocked' }), /does not match/)
+    env.MUXMAP_SESSION_ID = second.id
+    await assert.rejects(call('set_context', { nodeId: parent.id, goal: 'overwrite' }), /own node/)
+    await assert.rejects(call('set_context', { status: 'working' }), /Invalid task/)
+    await assert.rejects(call('set_context', { context: { large: 'a'.repeat(17000) } }), /16 KiB/)
+    await assert.rejects(call('set_context', { context: JSON.parse('{"__proto__":"invalid"}') }), /Invalid context key/)
+    await assert.rejects(call('set_cwd', { cwd: '..' }), /absolute/)
+    await assert.rejects(call('set_cwd', { cwd: tmpdir() }), /outside/)
+    writeFileSync(join(root, 'file'), 'x')
+    await assert.rejects(call('set_cwd', { cwd: join(root, 'file') }), /directory/)
+    if (process.platform !== 'win32') {
+      symlinkSync(tmpdir(), join(root, 'escape'))
+      await assert.rejects(call('set_cwd', { cwd: join(root, 'escape') }), /outside/)
+    }
+    await call('set_cwd', { cwd: root })
+    await call('set_cwd', { cwd: null })
+    const view = await call('get_context')
+    assert.equal(view.node.cwd, cwd)
+    assert.equal(view.parent.goal, 'Ship')
+    assert.deepEqual(view.effectiveContext, { api: '/auth', limit: 8 })
+    assert.equal(view.parent.agentState, 'working')
+    assert.ok(!JSON.stringify(view).includes('private-id'))
+    await call('set_context', { context: { limit: 3 }, status: 'blocked' })
+    const details = await call('get_node', { nodeId: parent.id })
+    assert.equal(details.notes[0].body, 'Artifact')
+    assert.equal(details.node.context.limit, 8)
+    const tree = await call('get_tree', { scope: 'parent', depth: 1, limit: 2 })
+    assert.equal(tree.total, 3)
+    assert.equal(tree.nextOffset, 2)
+    assert.equal(tree.nodes[0].id, parent.id)
+    assert.equal(tree.nodes[0].status, 'in_progress')
+    assert.equal(tree.nodes[0].context, undefined)
+    assert.equal((await call('get_tree', { scope: 'parent', offset: 2 })).nodes.length, 1)
+    assert.equal((await call('get_tree', { scope: 'siblings' })).nodes[0].id, peer.id)
+    assert.equal((await call('get_tree', { scope: 'ancestors' })).nodes.at(-1).id, parent.id)
+    assert.equal((await call('get_tree', { scope: 'self' })).nodes[0].status, 'blocked')
+    store.archiveNode(parent.id)
+    await assert.rejects(call('get_context'), /not found/)
+    await assert.rejects(call('set_context', { goal: 'hidden' }), /not found/)
+    env.MUXMAP_NODE_ID = 'workspace'
+    assert.ok(!(await call('get_tree', { scope: 'workspace' })).nodes.some((node: { id: string }) => node.id === child.id))
+    await assert.rejects(call('get_node', { nodeId: child.id }), /not found/)
   } finally {
     await server.close()
     rmSync(root, { recursive: true, force: true })

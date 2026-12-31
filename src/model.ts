@@ -7,6 +7,16 @@ export type NodeType =
   | 'todo'
   | 'terminal'
 
+export const taskStatuses = ['pending', 'in_progress', 'blocked', 'done', 'cancelled'] as const
+export type TaskStatus = typeof taskStatuses[number]
+export const treeScopes = ['self', 'parent', 'ancestors', 'siblings', 'subtree', 'workspace'] as const
+
+export type NodeTask = {
+  goal?: string
+  context: Record<string, unknown>
+  result?: Record<string, unknown>
+}
+
 export type WorkNode = {
   id: string
   workspaceId: string
@@ -16,6 +26,9 @@ export type WorkNode = {
   project?: string
   color: string
   repoPath?: string
+  repoPathSourceId?: string
+  projectSourceId?: string
+  taskStatus?: TaskStatus
   jiraKey?: string
   note?: string
   sortOrder: number

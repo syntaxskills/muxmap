@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   seedNodes,
   type NodeType,
+  type NodeTask,
+  type TaskStatus,
   type AgentActivity,
   type AgentChannel,
   type AgentChannelRoute,
@@ -24,6 +26,7 @@ import {
   type Workspace,
   type WorkspaceGraph,
 } from '../src/model.ts'
+import { mergeTask, resolveDefaults, treePage, type TreeItem } from './nodeContext.ts'
 import { activeNodes, canReparentNode, reorderSiblings, type ReorderPosition } from '../src/graph.ts'
 import { agentActivityFromRecordedEvent } from './agents.ts'
 import { defaultNodeStepDefinitions, nodeStepKeys, normalizedNodeSteps } from '../src/nodeSteps.ts'
@@ -269,7 +272,7 @@ function estimateMessageTokens(text: string) {
   return Math.max(1, Math.ceil(text.length / 4))
 }
 
-export function createStore(path: string, options: { nodeStepDefinitions?: readonly NodeStepDefinition[] } = {}) {
+export function createStore(path: string, options: { nodeStepDefinitions?: readonly NodeStepDefinition[]; defaultCwd?: string } = {}) {
   let nodeStepDefinitions = options.nodeStepDefinitions?.length ? [...options.nodeStepDefinitions] : defaultNodeStepDefinitions
   const database = new DatabaseSync(path)
   database.exec(`
@@ -415,6 +418,9 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
     database.exec('ALTER TABLE nodes ADD COLUMN done_at TEXT')
   }
 
+  if (!nodeColumns.some((column) => column.name === 'task_status')) database.exec('ALTER TABLE nodes ADD COLUMN task_status TEXT')
+  if (!nodeColumns.some((column) => column.name === 'task_json')) database.exec('ALTER TABLE nodes ADD COLUMN task_json TEXT')
+
   const sessionColumns = database.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>
   if (!sessionColumns.some((column) => column.name === 'last_activity_at')) {
     database.exec('ALTER TABLE sessions ADD COLUMN last_activity_at TEXT')
@@ -507,6 +513,7 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
       jiraKey: row.jira_key ? String(row.jira_key) : undefined,
       note: row.note ? String(row.note) : undefined,
       sortOrder: Number(row.sort_order),
+      taskStatus: row.done_at ? 'done' : (row.task_status ?? 'pending') as TaskStatus,
       doneAt: row.done_at ? String(row.done_at) : undefined,
       archivedAt: row.archived_at ? String(row.archived_at) : undefined,
       createdAt: String(row.created_at),
@@ -720,6 +727,33 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
     }
   }
 
+  const nodeFields = 'id, workspace_id, parent_id, title, type, project, color, repo_path, jira_key, note, sort_order, created_at, updated_at, archived_at, done_at, task_status'
+  const ancestorQuery = `
+    WITH RECURSIVE chain(id, parent_id, depth) AS (
+      SELECT id, parent_id, 0 FROM nodes WHERE id = ?
+      UNION ALL
+      SELECT n.id, n.parent_id, chain.depth + 1 FROM nodes n JOIN chain ON n.id = chain.parent_id
+    )`
+  const nodeDefaults = database.prepare(`${ancestorQuery}
+    SELECT ${nodeFields} FROM nodes WHERE id IN (SELECT id FROM chain)
+  `)
+  const lineage = database.prepare(`${ancestorQuery}
+    SELECT n.*, s.status AS terminal_status, a.state AS agent_state FROM chain
+    JOIN nodes n ON n.id = chain.id
+    LEFT JOIN sessions s ON s.node_id = n.id LEFT JOIN agent_activity a ON a.tmux_name = s.tmux_name
+    ORDER BY chain.depth DESC
+  `)
+
+  function activeLineage(id: string) {
+    const rows = lineage.all(id)
+    if (!rows.length || rows.some((row) => row.archived_at)) throw new StoreValidationError('Active node not found', 404)
+    return rows
+  }
+
+  function readTask(row: Record<string, unknown>): NodeTask {
+    return row.task_json ? JSON.parse(String(row.task_json)) : { context: {} }
+  }
+
   const branchQuery = `
     WITH RECURSIVE branch(id) AS (
       SELECT id FROM nodes WHERE id = ?
@@ -752,10 +786,10 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
     getWorkspace(id: string): WorkspaceGraph {
       const row = database.prepare('SELECT * FROM workspaces WHERE id = ?').get(id) as Record<string, unknown> | undefined
       if (!row) throw new Error('Workspace not found')
-      const nodes = database.prepare('SELECT * FROM nodes WHERE workspace_id = ? ORDER BY sort_order, created_at').all(id) as Record<string, unknown>[]
+      const nodes = database.prepare(`SELECT ${nodeFields} FROM nodes WHERE workspace_id = ? ORDER BY sort_order, created_at`).all(id) as Record<string, unknown>[]
       const sessions = database.prepare('SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at').all(id) as Record<string, unknown>[]
       const channels = database.prepare('SELECT * FROM agent_channels WHERE workspace_id = ? AND status = ? ORDER BY created_at').all(id, 'open') as Record<string, unknown>[]
-      const mappedNodes = nodes.map(mapNode)
+      const mappedNodes = resolveDefaults(nodes.map(mapNode))
       const steps = nodeStepsByNodeId(mappedNodes.map((node) => node.id))
       const notes = nodeNotesByNodeId(mappedNodes.map((node) => node.id))
       return { workspace: mapWorkspace(row), nodes: mappedNodes.map((node) => ({ ...node, steps: steps.get(node.id), notes: notes.get(node.id) })), sessions: sessions.map(mapSession), nodeStepDefinitions: [...nodeStepDefinitions], channels: channels.map(mapAgentChannel) }
@@ -860,13 +894,66 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
     },
 
     getNode(id: string) {
-      const row = database.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as Record<string, unknown> | undefined
-      return row ? mapNode(row) : undefined
+      return resolveDefaults(nodeDefaults.all(id).map(mapNode)).find((node) => node.id === id)
     },
 
     listActiveNodes() {
-      const rows = database.prepare('SELECT * FROM nodes').all() as Record<string, unknown>[]
-      return activeNodes(rows.map(mapNode))
+      const rows = database.prepare(`SELECT ${nodeFields} FROM nodes`).all()
+      return activeNodes(resolveDefaults(rows.map(mapNode)))
+    },
+
+    getNodeTree(id: string, params: URLSearchParams) {
+      const rows = database.prepare(`
+        SELECT n.id, n.parent_id AS parentId, n.title, n.type, n.archived_at AS archivedAt,
+          CASE WHEN n.done_at IS NOT NULL THEN 'done' ELSE COALESCE(n.task_status, 'pending') END AS status,
+          s.status AS terminalStatus, a.state AS agentState
+        FROM nodes n LEFT JOIN sessions s ON s.node_id = n.id LEFT JOIN agent_activity a ON a.tmux_name = s.tmux_name
+        WHERE n.workspace_id = (SELECT workspace_id FROM nodes WHERE id = ?)
+        ORDER BY n.sort_order, n.created_at, n.id
+      `).all(id) as TreeItem[]
+      return treePage(rows, id, params)
+    },
+
+    getNodeContext(id: string) {
+      const rows = activeLineage(id)
+      const nodes = resolveDefaults(rows.map(mapNode))
+      const effectiveContext: Record<string, unknown> = {}
+      const contextSources: Record<string, string> = {}
+      const chain = nodes.map((node, index) => {
+        const row = rows[index]
+        const task = readTask(row)
+        for (const [key, value] of Object.entries(task.context)) {
+          effectiveContext[key] = value
+          contextSources[key] = node.id
+        }
+        return {
+          id: node.id, parentId: node.parentId, title: node.title, type: node.type, status: node.taskStatus!,
+          project: node.project, projectSourceId: node.projectSourceId,
+          cwd: node.repoPath ?? options.defaultCwd ?? process.cwd(), cwdSourceId: node.repoPathSourceId, cwdIsDefault: !node.repoPath,
+          jiraKey: node.jiraKey, note: node.note, updatedAt: node.updatedAt,
+          terminalStatus: row.terminal_status, agentState: row.agent_state, ...task,
+        }
+      })
+      return {
+        node: chain.at(-1)!, parent: chain.at(-2) ?? null,
+        ancestors: chain.slice(0, -1).map(({ id, title, status }) => ({ id, title, status })),
+        effectiveContext, contextSources,
+      }
+    },
+
+    updateNodeContext(id: string, patch: Record<string, unknown>) {
+      const row = activeLineage(id).at(-1)!
+      const taskJson = mergeTask(readTask(row), patch)
+      const status = patch.status as TaskStatus | undefined
+      const now = new Date().toISOString()
+      const doneAt = status === undefined ? row.done_at : status === 'done' ? row.done_at ?? now : null
+      const local = (key: 'project' | 'cwd', column: string) =>
+        patch[key] === undefined ? row[column] : (patch[key] as string | null)?.trim() || null
+      database.prepare(`
+        UPDATE nodes SET project = ?, repo_path = ?, task_json = ?, task_status = ?, done_at = ?, updated_at = ? WHERE id = ?
+      `).run(local('project', 'project'), local('cwd', 'repo_path'), taskJson, status ?? row.task_status, doneAt, now, id)
+      database.prepare('UPDATE workspaces SET updated_at = ? WHERE id = ?').run(now, row.workspace_id)
+      return this.getNodeContext(id)
     },
 
     getNodeSteps(id: string) {
@@ -986,9 +1073,9 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
         parentId: parent.id,
         title,
         type: input.type,
-        project: input.project ?? parent.project,
+        project: input.project?.trim() || undefined,
         color: input.color ?? parent.color,
-        repoPath: input.repoPath ?? parent.repoPath,
+        repoPath: input.repoPath?.trim() || undefined,
         jiraKey: input.jiraKey,
         note: input.note,
         sortOrder: next.value,
@@ -1007,12 +1094,13 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
       )
       database.prepare('UPDATE workspaces SET updated_at = ? WHERE id = ?').run(now, workspaceId)
       seedInitializedStep(node.id, now)
-      return { ...node, steps: listNodeStepsForNode(node.id) }
+      return { ...this.getNode(node.id)!, steps: listNodeStepsForNode(node.id) }
     },
 
     updateNode(id: string, input: UpdateNodeInput) {
-      const existing = this.getNode(id)
-      if (!existing) throw new Error('Node not found')
+      const row = database.prepare(`SELECT ${nodeFields} FROM nodes WHERE id = ?`).get(id)
+      if (!row) throw new Error('Node not found')
+      const existing = mapNode(row)
       const title = input.title === undefined ? existing.title : input.title.trim()
       const type = input.type ?? existing.type
       if (!title) throw new Error('Node title is required')
@@ -1032,21 +1120,21 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
       }
       database.prepare(`
         UPDATE nodes SET title = ?, type = ?, project = ?, color = ?, repo_path = ?,
-          jira_key = ?, note = ?, done_at = ?, updated_at = ? WHERE id = ?
+          jira_key = ?, note = ?, done_at = ?, task_status = ?, updated_at = ? WHERE id = ?
       `).run(
         updated.title, updated.type, updated.project ?? null, updated.color,
         updated.repoPath ?? null, updated.jiraKey ?? null, updated.note ?? null,
-        updated.doneAt ?? null,
+        updated.doneAt ?? null, input.doneAt === undefined ? existing.taskStatus! : updated.doneAt ? 'done' : 'pending',
         updated.updatedAt, updated.id,
       )
       database.prepare('UPDATE workspaces SET updated_at = ? WHERE id = ?').run(now, updated.workspaceId)
-      return updated
+      return this.getNode(id)!
     },
 
     reparentNode(id: string, parentId: string) {
       const node = this.getNode(id)
       if (!node) throw new Error('Node not found')
-      const rows = database.prepare('SELECT * FROM nodes WHERE workspace_id = ?').all(node.workspaceId) as Record<string, unknown>[]
+      const rows = database.prepare(`SELECT ${nodeFields} FROM nodes WHERE workspace_id = ?`).all(node.workspaceId) as Record<string, unknown>[]
       if (!canReparentNode(rows.map(mapNode), id, parentId)) throw new Error('Invalid parent: choose an active node outside this branch')
       const next = database.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS value FROM nodes WHERE parent_id = ?').get(parentId) as { value: number }
       const now = new Date().toISOString()
@@ -1067,8 +1155,8 @@ export function createStore(path: string, options: { nodeStepDefinitions?: reado
       const target = this.getNode(targetId)
       if (!node || !target) throw new Error('Node not found')
       if (!node.parentId || node.parentId !== target.parentId || node.id === target.id) throw new Error('Nodes must be distinct siblings')
-      const rows = database.prepare('SELECT * FROM nodes WHERE parent_id = ? ORDER BY sort_order, created_at').all(node.parentId) as Record<string, unknown>[]
-      const reordered = reorderSiblings(rows.map(mapNode), id, targetId, position).sort((a, b) => a.sortOrder - b.sortOrder)
+      const rows = database.prepare(`SELECT ${nodeFields} FROM nodes WHERE parent_id = ? ORDER BY sort_order, created_at`).all(node.parentId) as Record<string, unknown>[]
+      const reordered = reorderSiblings(resolveDefaults(rows.map(mapNode)), id, targetId, position).sort((a, b) => a.sortOrder - b.sortOrder)
       const update = database.prepare('UPDATE nodes SET sort_order = ?, updated_at = ? WHERE id = ?')
       const now = new Date().toISOString()
       database.exec('BEGIN')

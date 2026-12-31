@@ -70,6 +70,31 @@ The stdio MCP server is started by MCP clients with `node --experimental-strip-t
 - `muxmap_get_node_steps`
 - `muxmap_get_node_step_definitions`
 
+### Node context tools
+
+| Tool | Example arguments | Behavior |
+| --- | --- | --- |
+| `muxmap_get_context` | `{}` | Reads the current node, parent, ancestor path, effective shared values and source IDs. |
+| `muxmap_set_cwd` | `{"cwd":"/work/app"}` | Saves a directory on the current node. Use `{"fromCurrent":true}` to capture a live tmux directory or `{"cwd":null}` to inherit. |
+| `muxmap_set_context` | `{"status":"in_progress","goal":"Add tests","context":{"api":"/login","tags":["auth"]}}` | Patches local fields. Set a shared key to `null` to remove its override. |
+| `muxmap_get_tree` | `{"scope":"parent","depth":1,"limit":50,"offset":0}` | Reads a page of compact nodes with IDs, parent IDs, titles, types and separate task, terminal and agent states. |
+| `muxmap_get_node` | `{"nodeId":"…"}` | Reads one active node's context, result, lifecycle steps and latest 20 notes. |
+
+Use `muxmap_set_context({"status":"done","result":{"summary":"Login works","testsPassed":24}})` to publish a result. Valid task states are `pending`, `in_progress`, `blocked`, `done` and `cancelled`. The todo checkbox and task completion stay in sync. Agent hooks only update runtime activity. Goals and results stay local. Clear either with `null`. The combined goal, local context and result are limited to 16 KiB per node. Keep large artifacts in files and share links through notes.
+
+Project and working directory overrides use the existing node columns. A missing override follows the nearest ancestor, including after a move. Shared JSON values merge by top-level key from root to leaf. A nearer object or array replaces the entire inherited value for that key. To change the project, pass `project` to `muxmap_set_context`. Set it to `null` to inherit. Directory writes resolve symlinks, require an existing directory and respect `MUXMAP_ALLOWED_ROOTS`. Restart and conversation recovery keep their existing directory logic.
+
+Tree scopes include `self`, `parent` (parent and direct children by default), `ancestors`, `siblings` (excluding self), `subtree` (default) and `workspace`. Tree depth counts edges from the requested root. For ancestors it limits the number of nearest parents. Pages default to 50 nodes with a maximum of 100. Pass `nextOffset` as `offset` until it is null. Archived branches are excluded. Use `muxmap_get_node` for details on demand. Context responses omit terminal output, transcripts and private session metadata. Treat published values and notes as shared data and keep secrets out of them.
+
+The adapter uses `MUXMAP_NODE_ID` for the current node. The two new write tools also require `MUXMAP_SESSION_ID`. MuxMap validates the active binding on the server and checks that its runtime exists. The adapter rejects other targets for bound note and lifecycle writes. This is a guard against accidental cross-node edits. The existing authenticated browser API still has workspace-wide access. Agents with shell access or shared credentials are trusted.
+
+- `GET /api/nodes/:nodeId/context` accepts `?details=1` for steps and notes.
+- `GET /api/nodes/:nodeId/tree` accepts `scope`, `depth`, `limit` and `offset`.
+- `PATCH /api/nodes/:nodeId/agent-context` requires the session ID in `X-MuxMap-Session-Id`.
+- `PATCH /api/nodes/:nodeId/context` saves human edits in Details.
+
+### Node notes
+
 Node notes are the primary durable context stream. Humans can add, edit, and delete entries in Details; agents can append concise messages or artifact links through MCP; terminal link activation records files and web artifacts without delaying navigation. Jira, GitHub, GitLab, Lark, file, web, and AI entries receive distinct provider metadata. The older configurable lifecycle steps remain available for compatibility and are hidden by default.
 
 Node note API:

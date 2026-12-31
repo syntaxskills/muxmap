@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { accessSync, constants, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import type { AgentActivity, AgentKind, TerminalBackend, TerminalSession } from '../src/model.ts'
@@ -301,6 +301,7 @@ function safePath(path: string | undefined, roots: string[]) {
     return child === '' || (!child.startsWith('..') && !isAbsolute(child))
   })
   if (!allowed) throw new Error('Terminal path is outside allowed repository roots')
+  if (!statSync(candidate).isDirectory()) throw new Error('Terminal path must be a directory')
   return candidate
 }
 
@@ -626,6 +627,22 @@ export function createSessionManager(
       if (changing.has(session.runtimeName) || ['stopped', 'suspended'].includes(session.status)) return false
       const cachedRuntimeExists = runtimeExistsInCachedSnapshot(session)
       return cachedRuntimeExists ?? true
+    },
+
+    async contextDirectory(session: TerminalSession | undefined, path: unknown, fromCurrent: unknown) {
+      if (fromCurrent === true) {
+        if (!session || path !== undefined) throw new Error('fromCurrent requires a session and no cwd')
+        const adapter = adapterFor(session.backend)
+        const cwd = adapter.currentWorkingDirectoryAsync
+          ? await adapter.currentWorkingDirectoryAsync(session.runtimeName)
+          : adapter.currentWorkingDirectory?.(session.runtimeName)
+        if (!cwd) throw new Error('Live terminal directory unavailable. Supply cwd explicitly.')
+        return safePath(cwd, allowedRoots)
+      }
+      if (fromCurrent !== undefined) throw new Error('fromCurrent must be true when supplied')
+      if (path === null) return null
+      if (typeof path !== 'string' || !isAbsolute(expandHome(path.trim()))) throw new Error('cwd must be an absolute directory, ~ path, or null')
+      return safePath(path.trim(), allowedRoots)
     },
 
     currentWorkingDirectory(id: string) {
